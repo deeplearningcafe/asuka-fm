@@ -90,16 +90,8 @@ def sde_step_with_logprob(
     noise_level: float = 0.7,
     prev_sample: Optional[torch.Tensor] = None,
     generator: Optional[torch.Generator] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Reverse SDE step for Flow Matching converting velocity to mean drift
-    and calculating transition log-probabilities.
-
-    Time convention in asuka-fm:
-        t = 0.0 is pure Gaussian noise (alpha=0, sigma=1).
-        t = 1.0 is clean data (alpha=1, sigma=0).
-        dt > 0 integrates forward from noise to data.
-    """
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    """Reverse SDE step for Flow Matching with RatioNorm metadata."""
     sample_f32 = sample.float()
     model_f32 = model_output.float()
     prev_f32 = prev_sample.float() if prev_sample is not None else None
@@ -120,11 +112,10 @@ def sde_step_with_logprob(
 
     sigma_safe = sigma.clamp(min=dt)
 
-    # SDE diffusion coefficient g(t) = std_dev_t
     std_dev_t = torch.sqrt(sigma / denom_1_minus_sigma) * noise_level
-    std_dev_step = std_dev_t * math.sqrt(dt)
+    sqrt_dt = math.sqrt(dt)
+    std_dev_step = std_dev_t * sqrt_dt
 
-    # Mean drift towards clean data (dt > 0, v = dx/dt = x0 - eps)
     decay_factor = 1.0 - ((std_dev_t**2) / (2.0 * sigma_safe)) * dt
     drift_factor = 1.0 + (std_dev_t**2) * (1.0 - sigma) / (2.0 * sigma_safe)
     prev_mean = sample_f32 * decay_factor + model_f32 * drift_factor * dt
@@ -147,15 +138,15 @@ def sde_step_with_logprob(
         - torch.log(std_dev_step.clamp(min=1e-8))
         - 0.5 * math.log(2.0 * math.pi)
     )
-
-    dim_indices = tuple(range(1, log_prob.ndim))
-    log_prob = log_prob.mean(dim=dim_indices)
+    log_prob = log_prob.mean(dim=tuple(range(1, log_prob.ndim)))
 
     return (
         prev_sample_out.to(sample.dtype),
         log_prob,
         prev_mean.to(sample.dtype),
         std_dev_step,
+        std_dev_t,
+        sqrt_dt,
     )
 
 
@@ -172,6 +163,10 @@ class FlowGRPOObjective(nn.Module):
         noise_level: float = 0.7,
         sde_type: str = "sde",
         use_unet_mult: bool = True,
+        rationorm: bool = False,
+        use_vkl: bool = False,
+        train_cfg: bool = False,
+        cfg_scale: float = 1.0,
     ):
         super().__init__()
         self.clip_range = float(clip_range)
@@ -180,11 +175,10 @@ class FlowGRPOObjective(nn.Module):
         self.noise_level = float(noise_level)
         self.sde_type = str(sde_type).lower()
         self.use_unet_mult = use_unet_mult
-
-    def _step_fn(self, **kwargs):
-        if self.sde_type == "cps":
-            return cps_step_with_logprob(**kwargs)
-        return sde_step_with_logprob(**kwargs)
+        self.rationorm = rationorm
+        self.use_vkl = use_vkl
+        self.cfg_scale = float(cfg_scale)
+        self.train_cfg = train_cfg or (self.cfg_scale > 1.0)
 
     def forward(
         self,
@@ -199,53 +193,121 @@ class FlowGRPOObjective(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         pos_map: Optional[torch.Tensor] = None,
         ref_model: Optional[nn.Module] = None,
+        old_prev_mean: Optional[torch.Tensor] = None,
+        uncond_condition: Optional[torch.Tensor] = None,
+        uncond_attention_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         t_model = timesteps * 1000.0 if self.use_unet_mult else timesteps
-        # this is the te output
-        model_kwargs = {
-            "encoder_hidden_states": condition,
-            "attention_mask": attention_mask,
-        }
-        if pos_map is not None:
-            model_kwargs["pos_map"] = pos_map
 
-        v_pred = model(latents, t_model, **model_kwargs)
-
-        # Transition log-prob under current policy
-        _, log_prob, prev_mean, std_dev_step = self._step_fn(
-            sample=latents,
-            model_output=v_pred,
-            t=timesteps,
-            dt=dt,
-            noise_level=self.noise_level,
-            prev_sample=next_latents,
+        use_cfg = (self.train_cfg or self.cfg_scale > 1.0) and (
+            uncond_condition is not None or (condition.shape[0] == 2 * latents.shape[0])
         )
 
-        # GRPO clipped surrogate policy loss
+        t_model = timesteps * 1000.0 if self.use_unet_mult else timesteps
+
+        # Dual-pass CFG forward pass matching rollout evaluation
+        if use_cfg:
+            if uncond_condition is not None:
+                combined_cond = torch.cat([uncond_condition, condition], dim=0)
+                combined_mask = (
+                    torch.cat([uncond_attention_mask, attention_mask], dim=0)
+                    if (
+                        attention_mask is not None and uncond_attention_mask is not None
+                    )
+                    else None
+                )
+            else:
+                combined_cond = condition
+                combined_mask = attention_mask
+
+            x_in = torch.cat([latents] * 2, dim=0)
+            t_in = torch.cat([t_model] * 2, dim=0)
+            model_kwargs = {
+                "encoder_hidden_states": combined_cond,
+                "attention_mask": combined_mask,
+            }
+            if pos_map is not None:
+                model_kwargs["pos_map"] = torch.cat([pos_map] * 2, dim=0)
+
+            out = model(x_in, t_in, **model_kwargs)
+            v_uncond, v_cond = out.chunk(2, dim=0)
+            v_pred = v_uncond + self.cfg_scale * (v_cond - v_uncond)
+        else:
+            model_kwargs = {
+                "encoder_hidden_states": condition,
+                "attention_mask": attention_mask,
+            }
+            if pos_map is not None:
+                model_kwargs["pos_map"] = pos_map
+            v_pred = model(latents, t_model, **model_kwargs)
+
+        if self.sde_type == "cps":
+            _, log_prob, prev_mean, std_dev_step = cps_step_with_logprob(
+                sample=latents,
+                model_output=v_pred,
+                t=timesteps,
+                dt=dt,
+                noise_level=self.noise_level,
+                prev_sample=next_latents,
+            )
+            sqrt_dt = math.sqrt(dt)
+        else:
+            (
+                _,
+                log_prob,
+                prev_mean,
+                std_dev_step,
+                _,
+                sqrt_dt,
+            ) = sde_step_with_logprob(
+                sample=latents,
+                model_output=v_pred,
+                t=timesteps,
+                dt=dt,
+                noise_level=self.noise_level,
+                prev_sample=next_latents,
+            )
+
         adv = torch.clamp(advantages, -self.adv_clip_max, self.adv_clip_max)
-        ratio = torch.exp(log_prob - old_log_probs)
+
+        # GRPO-Guard RatioNorm to correct mean bias and equalize variance
+        if self.rationorm and old_prev_mean is not None:
+            sigma_step_mean = std_dev_step.mean()
+            dim_indices = tuple(range(1, log_prob.ndim))
+            diff_mean_sq = (prev_mean - old_prev_mean).pow(2).mean(dim=dim_indices)
+            ratio_mean_bias = diff_mean_sq / (2.0 * (sigma_step_mean**2 + 1e-8))
+            norm_scale = sigma_step_mean.clamp(min=1e-4)
+            ratio = torch.exp((log_prob - old_log_probs + ratio_mean_bias) * norm_scale)
+        else:
+            ratio = torch.exp(log_prob - old_log_probs)
+
         unclipped_loss = -adv * ratio
         clipped_loss = -adv * torch.clamp(
             ratio, 1.0 - self.clip_range, 1.0 + self.clip_range
         )
         policy_loss = torch.mean(torch.maximum(unclipped_loss, clipped_loss))
 
-        # reference model KL penalty
+        # Gradient Reweighting
+        if self.rationorm and self.sde_type != "cps":
+            policy_loss = policy_loss / (sqrt_dt**2)
+
+        # Reference Model Regularization (v-KL prevents low-noise division)
         kl_loss = torch.tensor(0.0, device=latents.device)
         if self.beta > 0.0 and ref_model is not None:
             with torch.no_grad():
-                v_ref = ref_model(latents, t_model, **model_kwargs)
-                _, _, mean_ref, _ = self._step_fn(
-                    sample=latents,
-                    model_output=v_ref,
-                    t=timesteps,
-                    dt=dt,
-                    noise_level=self.noise_level,
-                    prev_sample=next_latents,
-                )
-            var = (std_dev_step**2).clamp(min=1e-8)
-            kl = ((prev_mean - mean_ref) ** 2) / (2.0 * var)
-            kl_loss = kl.mean()
+                if use_cfg:
+                    ref_out = ref_model(x_in, t_in, **model_kwargs)
+                    v_ref_u, v_ref_c = ref_out.chunk(2, dim=0)
+                    v_ref = v_ref_u + self.cfg_scale * (v_ref_c - v_ref_u)
+                else:
+                    v_ref = ref_model(latents, t_model, **model_kwargs)
+
+            if self.use_vkl:
+                kl_loss = 0.5 * torch.mean((v_pred - v_ref) ** 2)
+            else:
+                var = (std_dev_step**2).clamp(min=1e-4)
+                kl = ((prev_mean - next_latents) ** 2) / (2.0 * var)
+                kl_loss = kl.mean()
             total_loss = policy_loss + self.beta * kl_loss
         else:
             total_loss = policy_loss

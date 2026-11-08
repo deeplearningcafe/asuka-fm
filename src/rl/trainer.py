@@ -89,8 +89,12 @@ class RLTrainer(Trainer):
         self.train_batch_size = getattr(
             cfg.train, "batch_size", getattr(cfg.rl, "train_batch_size", 4)
         )
+        self.rollout_batch_size = getattr(cfg.rl, "rollout_batch_size", 4)
         self.sample_interval = getattr(cfg.sampling, "interval", 2500)
         self.rollout_log_interval = getattr(cfg.logging, "rollout_log_interval", 10)
+        self.rationorm = getattr(cfg.rl, "rationorm", False)
+        self.use_vkl = getattr(cfg.rl, "use_vkl", False)
+        self.train_cfg = getattr(cfg.rl, "train_cfg", self.cfg_scale > 1.0)
 
         # MixGRPO & Flow-GRPO-Fast
         self.window_size = int(getattr(cfg.rl, "window_size", 0))
@@ -98,7 +102,7 @@ class RLTrainer(Trainer):
         self.window_stride = int(getattr(cfg.rl, "window_stride", 1))
         self.window_strategy = getattr(cfg.rl, "window_strategy", "progressive").lower()
         self.sde_window_range = getattr(
-            cfg.rl, "sde_window_range", (0, self.num_sde_steps)
+            cfg.rl, "sde_window_range", (0, self.num_sde_steps // 2)
         )
 
         if self.window_size > 0:
@@ -166,6 +170,10 @@ class RLTrainer(Trainer):
             noise_level=self.noise_level,
             sde_type=self.sde_type,
             use_unet_mult=False if self.is_dit else True,
+            rationorm=self.rationorm,
+            use_vkl=self.use_vkl,
+            train_cfg=self.train_cfg,
+            cfg_scale=self.cfg_scale,
         )
 
         reward_cfg = cfg.rl.get("reward_config", {})
@@ -205,7 +213,17 @@ class RLTrainer(Trainer):
                 f"  Train Batch / Accum Steps : {self.train_batch_size} / "
                 f"{self.cfg.train.gradient_accumulation_steps}"
             )
+            logging.info(
+                f"  Global Batch Size         : {self.train_batch_size * self.cfg.train.gradient_accumulation_steps}"
+            )
             logging.info(f"  Evaluation Sample Interval: {self.sample_interval}")
+            logging.info(
+                f"  Window Size: {self.window_size} Window Interval: {self.sde_window_range}"
+            )
+            logging.info(f"  Use Train CFG: {self.train_cfg}")
+            logging.info(
+                f"  Using Ratio Norm (guard): {self.rationorm} / V-KL {self.use_vkl}"
+            )
             logging.info("=" * 60)
 
     def _get_active_window(self, iteration: int) -> Tuple[int, int]:
@@ -444,14 +462,17 @@ class RLTrainer(Trainer):
 
         all_latents, all_next_latents = [], []
         all_log_probs, all_timesteps = [], []
+        all_prev_means = []
         all_enc_states, all_attn_masks, all_pos_maps = [], [], []
+        all_u_enc_states, all_u_attn_masks = [], []
         final_latents_cpu = []
 
+        # TODO: use original prompt shape
         h = getattr(self.cfg.data, "resolution", 512)
         w = getattr(self.cfg.data, "resolution", 512)
         h_lat, w_lat = h // 8, w // 8
 
-        chunk_size = self.train_batch_size
+        chunk_size = self.rollout_batch_size
         for start_idx in range(0, num_samples, chunk_size):
             chunk_prompts = expanded_prompts[start_idx : start_idx + chunk_size]
             curr_bs = len(chunk_prompts)
@@ -459,6 +480,7 @@ class RLTrainer(Trainer):
             is_nl = getattr(self.cfg.data, "i1_dataset", False)
             tokens_list, mask_list = [], []
             for p in chunk_prompts:
+                # TODO: are we padding to max len always? no tiers?
                 t_tok, t_m = self.tokenizer.encode(
                     p,
                     max_len=self.max_seq_len,
@@ -508,6 +530,8 @@ class RLTrainer(Trainer):
                 combined_embeddings = torch.cat([u_enc_states, enc_states], dim=0)
                 combined_attn_mask = torch.cat([u_attn_mask, attn_mask], dim=0)
             else:
+                u_enc_states = None
+                u_attn_mask = None
                 combined_embeddings = enc_states
                 combined_attn_mask = attn_mask
 
@@ -535,7 +559,7 @@ class RLTrainer(Trainer):
             )
 
             chunk_lats, chunk_next_lats = [], []
-            chunk_lps, chunk_ts = [], []
+            chunk_lps, chunk_ts, chunk_means = [], [], []
 
             z_curr = z
             for step_idx in range(self.num_sde_steps):
@@ -548,19 +572,21 @@ class RLTrainer(Trainer):
                 in_window = l_win <= step_idx < r_win
                 cur_noise = self.noise_level if in_window else 0.0
 
-                z_next, log_p, _, _ = step_fn(
+                step_res = step_fn(
                     sample=z_curr,
                     model_output=v_pred,
                     t=t_tensor,
                     dt=self.dt,
                     noise_level=cur_noise,
                 )
+                z_next, log_p, p_mean = step_res[0], step_res[1], step_res[2]
 
                 if in_window:
                     chunk_lats.append(z_curr.cpu())
                     chunk_next_lats.append(z_next.cpu())
                     chunk_lps.append(log_p.cpu())
                     chunk_ts.append(t_tensor.cpu())
+                    chunk_means.append(p_mean.cpu())
 
                 z_curr = z_next
 
@@ -570,8 +596,12 @@ class RLTrainer(Trainer):
             all_next_latents.append(torch.stack(chunk_next_lats, dim=1))
             all_log_probs.append(torch.stack(chunk_lps, dim=1))
             all_timesteps.append(torch.stack(chunk_ts, dim=1))
+            all_prev_means.append(torch.stack(chunk_means, dim=1))
             all_enc_states.append(enc_states.cpu())
             all_attn_masks.append(attn_mask.cpu())
+            if u_enc_states is not None:
+                all_u_enc_states.append(u_enc_states.cpu())
+                all_u_attn_masks.append(u_attn_mask.cpu())
             all_pos_maps.append(pos_map.cpu())
 
             del z, wrapper, z_curr, z_next
@@ -620,11 +650,12 @@ class RLTrainer(Trainer):
         adv_matrix = advantages.unsqueeze(1).repeat(1, self.num_train_timesteps)
         torch.cuda.empty_cache()
 
-        return {
+        out_dict = {
             "latents": torch.cat(all_latents, dim=0),
             "next_latents": torch.cat(all_next_latents, dim=0),
             "log_probs": torch.cat(all_log_probs, dim=0),
             "timesteps": torch.cat(all_timesteps, dim=0),
+            "prev_sample_mean": torch.cat(all_prev_means, dim=0),
             "advantages": adv_matrix,
             "encoder_hidden_states": torch.cat(all_enc_states, dim=0),
             "attention_mask": torch.cat(all_attn_masks, dim=0),
@@ -635,6 +666,12 @@ class RLTrainer(Trainer):
             "preview_images": images[: min(4, len(images))],
             "preview_prompts": expanded_prompts[: min(4, len(images))],
         }
+        if all_u_enc_states:
+            out_dict["uncond_encoder_hidden_states"] = torch.cat(
+                all_u_enc_states, dim=0
+            )
+            out_dict["uncond_attention_mask"] = torch.cat(all_u_attn_masks, dim=0)
+        return out_dict
 
     def train_step(
         self,
@@ -648,10 +685,18 @@ class RLTrainer(Trainer):
         nlats = batch["next_latents"][:, j].to(self.device, non_blocking=True)
         ts = batch["timesteps"][:, j].to(self.device, non_blocking=True)
         old_lp = batch["log_probs"][:, j].to(self.device, non_blocking=True)
+        old_mean = batch["prev_sample_mean"][:, j].to(self.device, non_blocking=True)
         adv = batch["advantages"][:, j].to(self.device, non_blocking=True)
         cond = batch["encoder_hidden_states"].to(self.device, non_blocking=True)
         mask = batch["attention_mask"].to(self.device, non_blocking=True)
         pos = batch["pos_map"].to(self.device, non_blocking=True)
+
+        u_cond = batch.get("uncond_encoder_hidden_states")
+        if u_cond is not None:
+            u_cond = u_cond.to(self.device, non_blocking=True)
+        u_mask = batch.get("uncond_attention_mask")
+        if u_mask is not None:
+            u_mask = u_mask.to(self.device, non_blocking=True)
 
         with torch.autocast(
             device_type="cuda", dtype=self.autocast_dtype, enabled=True
@@ -668,6 +713,9 @@ class RLTrainer(Trainer):
                 attention_mask=mask,
                 pos_map=pos,
                 ref_model=self.ref_model,
+                old_prev_mean=old_mean,
+                uncond_condition=u_cond,
+                uncond_attention_mask=u_mask,
             )
             total_accum = (
                 self.cfg.train.gradient_accumulation_steps * self.num_train_timesteps
@@ -757,7 +805,7 @@ class RLTrainer(Trainer):
                         preview_wandb = [
                             wandb.Image(
                                 img.float().permute(1, 2, 0).numpy(),
-                                caption=f"Epoch {epoch + 1}: {p[:100]}",
+                                caption=f"Epoch {epoch + 1}: {p[:200]}",
                             )
                             for img, p in zip(preview_images, preview_prompts)
                         ]

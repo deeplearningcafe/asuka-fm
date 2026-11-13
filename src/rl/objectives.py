@@ -4,6 +4,58 @@ import torch.nn as nn
 from typing import Optional, Tuple, Dict, Any
 
 
+def edm_flow_step(
+    sample: torch.Tensor,
+    model_output: torch.Tensor,
+    t: torch.Tensor,
+    dt: float,
+    gamma: float = 0.0025,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """
+    EDM-style stochastic flow matching step (Algorithm 1 in FDFO).
+    Integrates forward t in [0, 1] where t=0 is noise and t=1 is clean data.
+    Overshoots towards clean data, then injects noise scaled to target time.
+    """
+    sample_f32 = sample.float()
+    v_f32 = model_output.float()
+
+    if isinstance(t, torch.Tensor):
+        t_val = t.view(-1, *([1] * (sample.ndim - 1))).float()
+    else:
+        t_val = float(t)
+
+    t_next = t_val + dt
+
+    # Deterministic step if gamma is zero or at terminal boundary
+    if gamma <= 0.0 or (
+        isinstance(t_next, torch.Tensor) and t_next.min() >= 1.0 - 1e-5
+    ):
+        next_sample = sample_f32 + v_f32 * dt
+        return next_sample.to(sample.dtype)
+
+    # Overshoot target time
+    t_tilde = ((1.0 + gamma) * t_next) / (1.0 + gamma * t_next)
+    dt_overshoot = t_tilde - t_val
+
+    overshoot_sample = sample_f32 + v_f32 * dt_overshoot
+
+    # Marginal scaling and noise re-injection at t_next
+    t_paper = 1.0 - t_tilde
+    denom = gamma * t_paper + 1.0
+    scale = 1.0 / denom
+    noise_scale = t_paper * math.sqrt(gamma * gamma + 2.0 * gamma) / denom
+
+    eps = torch.randn(
+        sample.shape,
+        generator=generator,
+        device=sample.device,
+        dtype=torch.float32,
+    )
+    next_sample = scale * overshoot_sample + noise_scale * eps
+    return next_sample.to(sample.dtype)
+
+
 # from https://github.com/yifan123/flow_grpo/blob/main/flow_grpo/diffusers_patch/sd3_sde_with_logprob.py#L11
 def cps_step_with_logprob(
     sample: torch.Tensor,
@@ -196,6 +248,7 @@ class FlowGRPOObjective(nn.Module):
         old_prev_mean: Optional[torch.Tensor] = None,
         uncond_condition: Optional[torch.Tensor] = None,
         uncond_attention_mask: Optional[torch.Tensor] = None,
+        **kwargs,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         t_model = timesteps * 1000.0 if self.use_unet_mult else timesteps
 
@@ -323,6 +376,150 @@ class FlowGRPOObjective(nn.Module):
                 "clipfrac": clipfrac.detach(),
                 "ratio_mean": ratio.mean().detach(),
                 "adv_mean": adv.mean().detach(),
+            }
+
+        return total_loss, metrics
+
+
+class FDFOObjective(nn.Module):
+    """
+    Finite Difference Flow Optimization (FDFO) Objective.
+    Directs intermediate flow velocities toward higher-reward paired endpoints,
+    decoupling flow updates from intermediate Brownian noise.
+    """
+
+    def __init__(
+        self,
+        clip_range: float = 0.03,
+        beta: float = 0.0,
+        clip_type: str = "spo",
+        use_unet_mult: bool = True,
+        train_cfg: bool = False,
+        cfg_scale: float = 1.0,
+    ):
+        super().__init__()
+        self.clip_range = float(clip_range)
+        self.beta = float(beta)
+        self.clip_type = str(clip_type).lower()
+        self.use_unet_mult = use_unet_mult
+        self.cfg_scale = float(cfg_scale)
+        self.train_cfg = train_cfg or (self.cfg_scale > 1.0)
+
+    def forward(
+        self,
+        model: nn.Module,
+        latents: torch.Tensor,
+        timesteps: torch.Tensor,
+        condition: torch.Tensor,
+        advantages: torch.Tensor,
+        ref_velocities: torch.Tensor,
+        delta_x: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        pos_map: Optional[torch.Tensor] = None,
+        ref_model: Optional[nn.Module] = None,
+        uncond_condition: Optional[torch.Tensor] = None,
+        uncond_attention_mask: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        t_model = timesteps * 1000.0 if self.use_unet_mult else timesteps
+
+        use_cfg = (self.train_cfg or self.cfg_scale > 1.0) and (
+            uncond_condition is not None or (condition.shape[0] == 2 * latents.shape[0])
+        )
+
+        if use_cfg:
+            if uncond_condition is not None:
+                combined_cond = torch.cat([uncond_condition, condition], dim=0)
+                combined_mask = (
+                    torch.cat([uncond_attention_mask, attention_mask], dim=0)
+                    if (
+                        attention_mask is not None and uncond_attention_mask is not None
+                    )
+                    else None
+                )
+            else:
+                combined_cond = condition
+                combined_mask = attention_mask
+
+            x_in = torch.cat([latents] * 2, dim=0)
+            t_in = torch.cat([t_model] * 2, dim=0)
+            model_kwargs = {
+                "encoder_hidden_states": combined_cond,
+                "attention_mask": combined_mask,
+            }
+            if pos_map is not None:
+                model_kwargs["pos_map"] = torch.cat([pos_map] * 2, dim=0)
+
+            out = model(x_in, t_in, **model_kwargs)
+            v_uncond, v_cond = out.chunk(2, dim=0)
+            v_pred = v_uncond + self.cfg_scale * (v_cond - v_uncond)
+        else:
+            model_kwargs = {
+                "encoder_hidden_states": condition,
+                "attention_mask": attention_mask,
+            }
+            if pos_map is not None:
+                model_kwargs["pos_map"] = pos_map
+            v_pred = model(latents, t_model, **model_kwargs)
+
+        # Latent MSE surrogate ratio: mean across spatial & channel dims
+        # Forward integration: v_target pulls towards positive delta_x
+        # v_target = (ref_velocities.float() + delta_x.float()).detach()
+        # ps_loss = -((v_pred.float() - v_target) ** 2).mean(dim=dim_indices)
+        # ps_loss_ref = -(delta_x.float() ** 2).mean(dim=dim_indices)
+
+        # log_ratio = torch.clamp(ps_loss - ps_loss_ref, min=-1.0, max=1.0)
+        # Compute ps_loss - ps_loss_ref directly via dv = v_pred - v_ref
+        # to avoid catastrophic cancellation when delta_x norm is large:
+        # -(dv - dx)^2 - (-dx^2) = 2 * dv * dx - dv^2
+        dim_indices = tuple(range(1, v_pred.ndim))
+        dv = v_pred.float() - ref_velocities.float()
+        dx = delta_x.float()
+        log_ratio = (2.0 * dv * dx - dv * dv).mean(dim=dim_indices)
+        ratio = torch.exp(log_ratio)
+        d_r = advantages.float()
+
+        if self.clip_type == "spo":
+            # Simple Policy Optimization (SPO) surrogate objective
+            penalty = (d_r.abs() / (2.0 * self.clip_range)) * ((ratio - 1.0) ** 2)
+            policy_loss = -(d_r * ratio) + penalty
+        else:
+            # Proximal Policy Optimization (PPO) clipping
+            unclipped_loss = -d_r * ratio
+            clipped_ratio = torch.clamp(
+                ratio, 1.0 - self.clip_range, 1.0 + self.clip_range
+            )
+            clipped_loss = -d_r * clipped_ratio
+            policy_loss = torch.maximum(unclipped_loss, clipped_loss)
+
+        total_policy_loss = torch.mean(policy_loss)
+
+        kl_loss = torch.tensor(0.0, device=latents.device)
+        if self.beta > 0.0 and ref_model is not None:
+            with torch.no_grad():
+                if use_cfg:
+                    ref_out = ref_model(x_in, t_in, **model_kwargs)
+                    v_ref_u, v_ref_c = ref_out.chunk(2, dim=0)
+                    v_ref_pred = v_ref_u + self.cfg_scale * (v_ref_c - v_ref_u)
+                else:
+                    v_ref_pred = ref_model(latents, t_model, **model_kwargs)
+
+            kl_loss = 0.5 * torch.mean((v_pred.float() - v_ref_pred.float()) ** 2)
+            total_loss = total_policy_loss + self.beta * kl_loss
+        else:
+            total_loss = total_policy_loss
+
+        with torch.no_grad():
+            clipfrac = torch.mean((torch.abs(ratio - 1.0) > self.clip_range).float())
+            approx_kl = 0.5 * torch.mean(log_ratio**2)
+            metrics = {
+                "loss": total_loss.detach(),
+                "policy_loss": total_policy_loss.detach(),
+                "kl_loss": kl_loss.detach(),
+                "approx_kl": approx_kl.detach(),
+                "clipfrac": clipfrac.detach(),
+                "ratio_mean": ratio.mean().detach(),
+                "adv_mean": d_r.mean().detach(),
             }
 
         return total_loss, metrics

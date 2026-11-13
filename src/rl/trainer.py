@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+import gc
 
 import numpy as np
 import torch
@@ -24,8 +25,10 @@ from src.diffusion.sampling import (
 )
 from src.rl.objectives import (
     FlowGRPOObjective,
+    FDFOObjective,
     sde_step_with_logprob,
     cps_step_with_logprob,
+    edm_flow_step,
 )
 from src.rl.rewards import multi_score
 from src.utils.logging import (
@@ -76,12 +79,10 @@ class RLTrainer(Trainer):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
         self.rollout_num_prompts = getattr(cfg.rl, "rollout_num_prompts", 4)
-        self.group_num_samples = getattr(cfg.rl, "group_num_samples", 24)
         self.num_sde_steps = getattr(cfg.rl, "num_sde_steps", 10)
         self.noise_level = getattr(cfg.rl, "noise_level", 0.7)
         self.timestep_fraction = getattr(cfg.rl, "timestep_fraction", 0.99)
         self.sde_type = getattr(cfg.rl, "sde_type", "sde").lower()
-        self.clip_range = getattr(cfg.rl, "clip_range", 0.2)
         self.adv_clip_max = getattr(cfg.rl, "adv_clip_max", 5.0)
         self.beta = getattr(cfg.rl, "beta", 0.0)
         self.cfg_scale = getattr(cfg.rl, "cfg_scale", 4.5)
@@ -95,6 +96,17 @@ class RLTrainer(Trainer):
         self.rationorm = getattr(cfg.rl, "rationorm", False)
         self.use_vkl = getattr(cfg.rl, "use_vkl", False)
         self.train_cfg = getattr(cfg.rl, "train_cfg", self.cfg_scale > 1.0)
+        self.algorithm = getattr(cfg.rl, "algorithm", "flow_grpo").lower()
+        self.gamma = float(getattr(cfg.rl, "gamma", 0.0025))
+        self.clip_type = getattr(cfg.rl, "clip_type", "spo").lower()
+
+        # FDFO enforces paired rollouts (K=2) with shared initial seeds
+        if self.algorithm == "fdfo":
+            self.group_num_samples = 2
+            self.clip_range = getattr(cfg.rl, "clip_range", 3e-2)
+        else:
+            self.group_num_samples = getattr(cfg.rl, "group_num_samples", 24)
+            self.clip_range = getattr(cfg.rl, "clip_range", 1e-4)
 
         # MixGRPO & Flow-GRPO-Fast
         self.window_size = int(getattr(cfg.rl, "window_size", 0))
@@ -111,6 +123,14 @@ class RLTrainer(Trainer):
             self.num_train_timesteps = max(
                 1, int(self.num_sde_steps * self.timestep_fraction)
             )
+
+        # we apply train shift to the sde steps
+        self.shift = float(getattr(cfg.rl, "shift", getattr(cfg.train, "shift", 1.0)))
+        t_grid = torch.linspace(0.0, 1.0, self.num_sde_steps + 1)
+        if self.shift != 1.0:
+            t_grid = t_grid / (self.shift - (self.shift - 1.0) * t_grid)
+        self.t_grid = t_grid
+        self.dt_steps = t_grid[1:] - t_grid[:-1]
         self.dt = 1.0 / self.num_sde_steps
 
         # Recalibrate LR scheduler
@@ -163,18 +183,28 @@ class RLTrainer(Trainer):
         else:
             self.ref_model = None
 
-        self.objective = FlowGRPOObjective(
-            clip_range=self.clip_range,
-            adv_clip_max=self.adv_clip_max,
-            beta=self.beta,
-            noise_level=self.noise_level,
-            sde_type=self.sde_type,
-            use_unet_mult=False if self.is_dit else True,
-            rationorm=self.rationorm,
-            use_vkl=self.use_vkl,
-            train_cfg=self.train_cfg,
-            cfg_scale=self.cfg_scale,
-        )
+        if self.algorithm == "fdfo":
+            self.objective = FDFOObjective(
+                clip_range=self.clip_range,
+                beta=self.beta,
+                clip_type=self.clip_type,
+                use_unet_mult=False if self.is_dit else True,
+                train_cfg=self.train_cfg,
+                cfg_scale=self.cfg_scale,
+            )
+        else:
+            self.objective = FlowGRPOObjective(
+                clip_range=self.clip_range,
+                adv_clip_max=self.adv_clip_max,
+                beta=self.beta,
+                noise_level=self.noise_level,
+                sde_type=self.sde_type,
+                use_unet_mult=False if self.is_dit else True,
+                rationorm=self.rationorm,
+                use_vkl=self.use_vkl,
+                train_cfg=self.train_cfg,
+                cfg_scale=self.cfg_scale,
+            )
 
         reward_cfg = cfg.rl.get("reward_config", {})
         self.reward_fn = multi_score(self.device, reward_cfg)
@@ -445,14 +475,21 @@ class RLTrainer(Trainer):
             self.text_encoder.train()
 
     @torch.no_grad()
-    def rollout_sampling(self, iteration: int) -> Dict[str, torch.Tensor]:
+    def rollout_sampling(
+        self,
+        iteration: int,
+        l_win: Optional[int] = None,
+        r_win: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """Generates mixed ODE-SDE rollouts and computes rewards."""
         unet_base = self.unet.module if self.is_ddp else self.unet
         unet_base.eval()
         if self.train_te:
             self.text_encoder.eval()
+        self.vae.eval()
 
-        l_win, r_win = self._get_active_window(iteration)
+        if l_win is None or r_win is None:
+            l_win, r_win = self._get_active_window(iteration)
         prompts = [next(self._prompt_stream) for _ in range(self.rollout_num_prompts)]
         if self.global_rank == 0:
             logging.info(f"Rollout Prompts Sampled ({len(prompts)}): {prompts[:2]}")
@@ -462,7 +499,7 @@ class RLTrainer(Trainer):
 
         all_latents, all_next_latents = [], []
         all_log_probs, all_timesteps = [], []
-        all_prev_means = []
+        all_prev_means, all_vels = [], []
         all_enc_states, all_attn_masks, all_pos_maps = [], [], []
         all_u_enc_states, all_u_attn_masks = [], []
         final_latents_cpu = []
@@ -473,6 +510,8 @@ class RLTrainer(Trainer):
         h_lat, w_lat = h // 8, w // 8
 
         chunk_size = self.rollout_batch_size
+        if self.algorithm == "fdfo" and chunk_size % 2 != 0:
+            chunk_size = max(2, chunk_size - 1)
         for start_idx in range(0, num_samples, chunk_size):
             chunk_prompts = expanded_prompts[start_idx : start_idx + chunk_size]
             curr_bs = len(chunk_prompts)
@@ -535,11 +574,30 @@ class RLTrainer(Trainer):
                 combined_embeddings = enc_states
                 combined_attn_mask = attn_mask
 
-            z = torch.randn(
-                (curr_bs, self.in_channels, h_lat, w_lat),
-                device=self.device,
-                dtype=self.dtype,
-            )
+            # TODO: add in config same seed
+            if self.algorithm == "fdfo":
+                assert curr_bs % 2 == 0, (
+                    "rollout_batch_size must be even for FDFO pairs"
+                )
+                z_base = torch.randn(
+                    (curr_bs // 2, self.in_channels, h_lat, w_lat),
+                    device=self.device,
+                    dtype=torch.float32,
+                )
+                z = z_base.repeat_interleave(2, dim=0)
+                if self.gamma > 0.0:
+                    # Prior churn decouples pairs at t=0
+                    p_scale = 1.0 / (self.gamma + 1.0)
+                    p_noise = math.sqrt((self.gamma + 1.0) ** 2 - 1.0) / (
+                        self.gamma + 1.0
+                    )
+                    z = p_scale * z + p_noise * torch.randn_like(z)
+            else:
+                z = torch.randn(
+                    (curr_bs, self.in_channels, h_lat, w_lat),
+                    device=self.device,
+                    dtype=torch.float32,
+                )
 
             wrapper = CFGModelWrapper(
                 unet=unet_base,
@@ -560,43 +618,71 @@ class RLTrainer(Trainer):
 
             chunk_lats, chunk_next_lats = [], []
             chunk_lps, chunk_ts, chunk_means = [], [], []
+            chunk_vels = []
 
             z_curr = z
             for step_idx in range(self.num_sde_steps):
-                t_val = step_idx * self.dt
+                t_val = float(self.t_grid[step_idx].item())
+                dt_step = float(self.dt_steps[step_idx].item())
                 t_tensor = torch.full((curr_bs,), t_val, device=self.device)
 
                 with torch.autocast(device_type="cuda", dtype=self.autocast_dtype):
                     v_pred = wrapper(z_curr, t_tensor)
 
                 in_window = l_win <= step_idx < r_win
-                cur_noise = self.noise_level if in_window else 0.0
 
-                step_res = step_fn(
-                    sample=z_curr,
-                    model_output=v_pred,
-                    t=t_tensor,
-                    dt=self.dt,
-                    noise_level=cur_noise,
-                )
-                z_next, log_p, p_mean = step_res[0], step_res[1], step_res[2]
+                if self.algorithm == "fdfo":
+                    cur_gamma = self.gamma if in_window else 0.0
+                    z_next = edm_flow_step(
+                        sample=z_curr,
+                        model_output=v_pred,
+                        t=t_tensor,
+                        dt=dt_step,
+                        gamma=cur_gamma,
+                    )
+                    log_p = torch.zeros(curr_bs, device=self.device)
+                    p_mean = z_next
+                else:
+                    cur_noise = self.noise_level if in_window else 0.0
+                    step_res = step_fn(
+                        sample=z_curr,
+                        model_output=v_pred,
+                        t=t_tensor,
+                        dt=dt_step,
+                        noise_level=cur_noise,
+                    )
+                    z_next, log_p, p_mean = (
+                        step_res[0],
+                        step_res[1],
+                        step_res[2],
+                    )
 
                 if in_window:
                     chunk_lats.append(z_curr.cpu())
-                    chunk_next_lats.append(z_next.cpu())
-                    chunk_lps.append(log_p.cpu())
                     chunk_ts.append(t_tensor.cpu())
-                    chunk_means.append(p_mean.cpu())
+                    if self.algorithm == "fdfo":
+                        chunk_vels.append(v_pred.cpu())
+                    else:
+                        # flow-grpo needs them
+                        chunk_next_lats.append(z_next.cpu())
+                        chunk_lps.append(log_p.cpu())
+                        if self.rationorm:
+                            chunk_means.append(p_mean.cpu())
 
                 z_curr = z_next
 
             final_latents_cpu.append(z_curr.cpu())
 
             all_latents.append(torch.stack(chunk_lats, dim=1))
-            all_next_latents.append(torch.stack(chunk_next_lats, dim=1))
-            all_log_probs.append(torch.stack(chunk_lps, dim=1))
             all_timesteps.append(torch.stack(chunk_ts, dim=1))
-            all_prev_means.append(torch.stack(chunk_means, dim=1))
+            if self.algorithm == "fdfo":
+                all_vels.append(torch.stack(chunk_vels, dim=1))
+            else:
+                all_next_latents.append(torch.stack(chunk_next_lats, dim=1))
+                all_log_probs.append(torch.stack(chunk_lps, dim=1))
+                if self.rationorm:
+                    all_prev_means.append(torch.stack(chunk_means, dim=1))
+
             all_enc_states.append(enc_states.cpu())
             all_attn_masks.append(attn_mask.cpu())
             if u_enc_states is not None:
@@ -604,12 +690,17 @@ class RLTrainer(Trainer):
                 all_u_attn_masks.append(u_attn_mask.cpu())
             all_pos_maps.append(pos_map.cpu())
 
-            del z, wrapper, z_curr, z_next
+            # free ram
+            del z, wrapper, z_curr, z_next, tokens, mask
+            del enc_states, attn_mask, pos_map
+            del combined_embeddings, combined_attn_mask
+            del u_enc_states, u_attn_mask
             torch.cuda.empty_cache()
 
         vae_bs = getattr(self.cfg.models, "vae_batch_size", 2)
         vae_dtype = next(self.vae.parameters()).dtype
         all_final_lats = torch.cat(final_latents_cpu, dim=0)
+        del final_latents_cpu
         decoded_images_cpu = []
 
         for v_i in range(0, num_samples, vae_bs):
@@ -624,9 +715,21 @@ class RLTrainer(Trainer):
 
         images = torch.cat(decoded_images_cpu, dim=0)
         meta = [{"tag_weights": {}} for _ in expanded_prompts]
+        del decoded_images_cpu
 
         rewards_dict, _ = self.reward_fn(images, expanded_prompts, meta)
         raw_rewards = torch.as_tensor(rewards_dict["avg"], dtype=torch.float32)
+
+        n_prev = min(4, images.shape[0])
+        preview_images = (
+            (images[:n_prev].clamp(0, 1) * 255.0)
+            .round()
+            .to(torch.uint8)
+            .permute(0, 2, 3, 1)
+            .cpu()
+            .contiguous()
+        )
+        del images, rewards_dict, meta
 
         raw_rewards_np = raw_rewards.cpu().numpy()
         zero_std_ratio, mean_reward_std, zero_prompts = calculate_zero_std_ratio(
@@ -638,54 +741,112 @@ class RLTrainer(Trainer):
                 f"[RL] Zero reward std detected on {len(zero_prompts)} "
                 f"prompts: {zero_prompts[:2]}"
             )
-        # Prompt-grouped advantage normalization
-        advantages = torch.zeros_like(raw_rewards)
-        for i in range(len(prompts)):
-            s_i = i * self.group_num_samples
-            e_i = s_i + self.group_num_samples
-            grp = raw_rewards[s_i:e_i]
-            std = grp.std()
-            advantages[s_i:e_i] = (grp - grp.mean()) / (std + 1e-4)
 
-        adv_matrix = advantages.unsqueeze(1).repeat(1, self.num_train_timesteps)
+        if self.algorithm == "fdfo":
+            r1 = raw_rewards[0::2]
+            r2 = raw_rewards[1::2]
+            r_diff = (r1 - r2) / 2.0
+            # dR = [ (r1 - r2)/2, (r2 - r1)/2, ... ]
+            d_r = torch.stack([r_diff, -r_diff], dim=1).reshape(-1)
+
+            x1 = all_final_lats[0::2].float()
+            x2 = all_final_lats[1::2].float()
+            endpoint_diff = (x2 - x1) / 2.0
+            # dx points from current branch to its partner
+            dx = torch.stack([-endpoint_diff, endpoint_diff], dim=1).reshape(
+                -1, *endpoint_diff.shape[1:]
+            )
+
+            # RMS normalization: cancels double-counting of dx norm in dR*dx
+            # TODO: this is done in training loop in official code
+            ms_norm = torch.mean(dx**2, dim=tuple(range(1, dx.ndim)), keepdim=True)
+            dx_norm = dx / (ms_norm + 1e-6)
+
+            adv_matrix = d_r.unsqueeze(1).repeat(1, self.num_train_timesteps)
+            del all_final_lats, x1, x2, endpoint_diff, dx, ms_norm
+        else:
+            # Prompt-grouped advantage normalization for Flow-GRPO
+            advantages = torch.zeros_like(raw_rewards)
+            for i in range(len(prompts)):
+                s_i = i * self.group_num_samples
+                e_i = s_i + self.group_num_samples
+                grp = raw_rewards[s_i:e_i]
+                std = grp.std()
+                advantages[s_i:e_i] = (grp - grp.mean()) / (std + 1e-4)
+
+            adv_matrix = advantages.unsqueeze(1).repeat(1, self.num_train_timesteps)
+            del all_final_lats
+
         torch.cuda.empty_cache()
 
-        out_dict = {
+        # Concatenate and free chunk lists one by one
+        out_dict: Dict[str, Any] = {
             "latents": torch.cat(all_latents, dim=0),
-            "next_latents": torch.cat(all_next_latents, dim=0),
-            "log_probs": torch.cat(all_log_probs, dim=0),
-            "timesteps": torch.cat(all_timesteps, dim=0),
-            "prev_sample_mean": torch.cat(all_prev_means, dim=0),
-            "advantages": adv_matrix,
-            "encoder_hidden_states": torch.cat(all_enc_states, dim=0),
-            "attention_mask": torch.cat(all_attn_masks, dim=0),
-            "pos_map": torch.cat(all_pos_maps, dim=0),
-            "rewards": raw_rewards,
-            "zero_std_ratio": zero_std_ratio,
-            "mean_reward_std": mean_reward_std,
-            "preview_images": images[: min(4, len(images))],
-            "preview_prompts": expanded_prompts[: min(4, len(images))],
         }
+        del all_latents
+        out_dict["timesteps"] = torch.cat(all_timesteps, dim=0)
+        del all_timesteps
+        out_dict["advantages"] = adv_matrix
+        out_dict["encoder_hidden_states"] = torch.cat(all_enc_states, dim=0)
+        del all_enc_states
+        out_dict["attention_mask"] = torch.cat(all_attn_masks, dim=0)
+        del all_attn_masks
+        out_dict["pos_map"] = torch.cat(all_pos_maps, dim=0)
+        del all_pos_maps
+        out_dict["rewards"] = raw_rewards
+        out_dict["zero_std_ratio"] = zero_std_ratio
+        out_dict["mean_reward_std"] = mean_reward_std
+        out_dict["preview_images"] = preview_images
+        out_dict["preview_prompts"] = expanded_prompts[:n_prev]
+
+        if self.algorithm == "fdfo":
+            out_dict["delta_x"] = dx_norm
+            out_dict["ref_velocities"] = torch.cat(all_vels, dim=0)
+            del dx_norm, all_vels
+        else:
+            out_dict["next_latents"] = torch.cat(all_next_latents, dim=0)
+            del all_next_latents
+            out_dict["log_probs"] = torch.cat(all_log_probs, dim=0)
+            del all_log_probs
+            if self.rationorm:
+                out_dict["prev_sample_mean"] = torch.cat(all_prev_means, dim=0)
+            del all_prev_means
+
         if all_u_enc_states:
             out_dict["uncond_encoder_hidden_states"] = torch.cat(
                 all_u_enc_states, dim=0
             )
+            del all_u_enc_states
             out_dict["uncond_attention_mask"] = torch.cat(all_u_attn_masks, dim=0)
+            del all_u_attn_masks
+
         return out_dict
 
     def train_step(
         self,
         batch: Dict[str, torch.Tensor],
         j: int,
+        dt: Optional[float] = None,
     ) -> Dict[str, torch.Tensor]:
         """
         Executes a single policy gradient update step on timestep j.
         """
-        lats = batch["latents"][:, j].to(self.device, non_blocking=True)
-        nlats = batch["next_latents"][:, j].to(self.device, non_blocking=True)
+        step_dt = self.dt if dt is None else dt
+        lats = batch["latents"][:, j].to(
+            self.device, dtype=self.dtype, non_blocking=True
+        )
+        nlats = batch.get("next_latents")
+        if nlats is not None:
+            nlats = nlats[:, j].to(self.device, dtype=self.dtype, non_blocking=True)
         ts = batch["timesteps"][:, j].to(self.device, non_blocking=True)
-        old_lp = batch["log_probs"][:, j].to(self.device, non_blocking=True)
-        old_mean = batch["prev_sample_mean"][:, j].to(self.device, non_blocking=True)
+        old_lp = batch.get("log_probs")
+        if old_lp is not None:
+            old_lp = old_lp[:, j].to(self.device, non_blocking=True)
+        old_mean = batch.get("prev_sample_mean")
+        if old_mean is not None:
+            old_mean = old_mean[:, j].to(
+                self.device, dtype=self.dtype, non_blocking=True
+            )
         adv = batch["advantages"][:, j].to(self.device, non_blocking=True)
         cond = batch["encoder_hidden_states"].to(self.device, non_blocking=True)
         mask = batch["attention_mask"].to(self.device, non_blocking=True)
@@ -698,6 +859,14 @@ class RLTrainer(Trainer):
         if u_mask is not None:
             u_mask = u_mask.to(self.device, non_blocking=True)
 
+        ref_v = batch.get("ref_velocities")
+        if ref_v is not None:
+            ref_v = ref_v[:, j].to(self.device, non_blocking=True)
+
+        dx = batch.get("delta_x")
+        if dx is not None:
+            dx = dx.to(self.device, non_blocking=True)
+
         with torch.autocast(
             device_type="cuda", dtype=self.autocast_dtype, enabled=True
         ):
@@ -706,7 +875,7 @@ class RLTrainer(Trainer):
                 latents=lats,
                 next_latents=nlats,
                 timesteps=ts,
-                dt=self.dt,
+                dt=step_dt,
                 old_log_probs=old_lp,
                 advantages=adv,
                 condition=cond,
@@ -716,6 +885,8 @@ class RLTrainer(Trainer):
                 old_prev_mean=old_mean,
                 uncond_condition=u_cond,
                 uncond_attention_mask=u_mask,
+                ref_velocities=ref_v,
+                delta_x=dx,
             )
             total_accum = (
                 self.cfg.train.gradient_accumulation_steps * self.num_train_timesteps
@@ -813,6 +984,8 @@ class RLTrainer(Trainer):
 
                     log_metrics(rollout_log, step=self.global_step, commit=False)
 
+                del preview_images, preview_prompts
+
                 self.unet.train()
                 if self.train_te:
                     self.text_encoder.train()
@@ -820,12 +993,8 @@ class RLTrainer(Trainer):
                 total_samples = rollout_data["latents"].shape[0]
 
                 for inner in range(self.num_inner_epochs):
+                    # Slice by permuted indices instead of duplicating the dict
                     perm = torch.randperm(total_samples, device="cpu")
-                    shuffled = {
-                        k: v[perm]
-                        for k, v in rollout_data.items()
-                        if isinstance(v, torch.Tensor) and v.shape[0] == total_samples
-                    }
 
                     batch_slices = list(range(0, total_samples, self.train_batch_size))
                     accum_steps = self.cfg.train.gradient_accumulation_steps
@@ -841,9 +1010,12 @@ class RLTrainer(Trainer):
                     self.optimizer.zero_grad(set_to_none=True)
 
                     for idx, b_idx in enumerate(pbar):
+                        batch_perm = perm[b_idx : b_idx + self.train_batch_size]
                         b_slice = {
-                            k: v[b_idx : b_idx + self.train_batch_size]
-                            for k, v in shuffled.items()
+                            k: v[batch_perm]
+                            for k, v in rollout_data.items()
+                            if isinstance(v, torch.Tensor)
+                            and v.shape[0] == total_samples
                         }
                         is_accum_step = (idx + 1) % accum_steps == 0 or (
                             idx + 1
@@ -858,8 +1030,11 @@ class RLTrainer(Trainer):
                                 )
                                 else contextlib.nullcontext()
                             )
+                            step_dt = float(self.dt_steps[l_win + j].item())
                             with sync_context:
-                                step_metrics = self.train_step(b_slice, j)
+                                step_metrics = self.train_step(b_slice, j, dt=step_dt)
+
+                        del b_slice
 
                         if is_accum_step:
                             if self.scaler:
@@ -942,6 +1117,11 @@ class RLTrainer(Trainer):
                                         self.global_step,
                                         io_executor=io_executor,
                                     )
+
+                del perm
+                del rollout_data
+                gc.collect()
+                torch.cuda.empty_cache()
 
                 save_interval = getattr(self.cfg.logging, "save_iteration_interval", 50)
                 if iteration % save_interval == 0 and self.global_rank == 0:

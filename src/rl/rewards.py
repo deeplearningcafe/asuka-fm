@@ -465,7 +465,6 @@ class AnimeMultiReward(nn.Module):
 
             for local_idx, res in enumerate(results):
                 global_idx = i + local_idx
-                print(f"global_idx {global_idx}")
                 prompt = prompts[global_idx]
 
                 # fallback to prompt regex
@@ -492,6 +491,7 @@ class AnimeMultiReward(nn.Module):
                     err = abs(detected - target)
                     scores[global_idx] = max(0.0, 1.0 - (err / float(target)))
 
+            del results, chunk_uint8, raw_chunk
         return scores
 
 

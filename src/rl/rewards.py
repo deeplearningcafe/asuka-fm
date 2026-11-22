@@ -14,6 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from ultralytics import YOLO
+from transformers import CLIPModel, CLIPProcessor
 
 
 PERSON_COUNT_REGEX = re.compile(r"\b(\d+)\+?\s*(?:girl|boy)s?\b", re.IGNORECASE)
@@ -495,22 +496,157 @@ class AnimeMultiReward(nn.Module):
         return scores
 
 
-def multi_score(device: torch.device, reward_config: Dict):
-    model = AnimeMultiReward(
-        swin_dir=reward_config.get("swin_dir", "model/wd_swinv2"),
-        four_cls_path=reward_config.get(
-            "four_cls_path", "models/four_class_classifier_best.pth"
-        ),
-        pair_model_path=reward_config.get(
-            "pair_model_path", "models/pair_classifier_best.pth"
-        ),
-        yolo_model_path=reward_config.get("yolo_model_path", "models/yolov8n-face.pt"),
-        device=device,
-        feature_dim=reward_config.get("feature_dim", 1024),
-        eval_batch_size=reward_config.get("eval_batch_size", 16),
-        yolo_conf=reward_config.get("yolo_conf", 0.45),
-    )
+class PickScoreReward(nn.Module):
+    """
+    PickScore human preference reward wrapper using CLIP-ViT-H-14.
+    Processes images in micro-batches to bound VRAM usage.
+    """
 
+    def __init__(
+        self,
+        device: Union[torch.device, str] = "cuda",
+        dtype: torch.dtype = torch.float32,
+        eval_batch_size: int = 16,
+        processor_path: str = "laion/CLIP-ViT-H-14-laion2B-s32B-b79K",
+        model_path: str = "yuvalkirstain/PickScore_v1",
+        score_scale: float = 26.0,
+        cache_dir: str = "models/rl",
+    ):
+        super().__init__()
+        self.device = device
+        self.dtype = dtype
+        self.eval_batch_size = eval_batch_size
+        self.score_scale = float(score_scale)
+
+        self.processor = CLIPProcessor.from_pretrained(
+            processor_path,
+            cache_dir=f"{cache_dir}/pickscore",
+        )
+        self.model = (
+            CLIPModel.from_pretrained(model_path, cache_dir=f"{cache_dir}/pickscore")
+            .eval()
+            .to(device=device, dtype=dtype)
+        )
+        self.requires_grad_(False)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        images: Union[torch.Tensor, List[Image.Image]],
+        prompts: List[str],
+    ) -> torch.Tensor:
+        if isinstance(images, torch.Tensor) and images.ndim == 3:
+            images = images.unsqueeze(0)
+
+        n_imgs = len(images)
+        logit_scale = self.model.logit_scale.exp()
+        scores_list = []
+
+        for i in range(0, n_imgs, self.eval_batch_size):
+            chunk = images[i : i + self.eval_batch_size]
+            chunk_prompts = prompts[i : i + self.eval_batch_size]
+
+            # Convert [0, 1] tensors to PIL RGB
+            if isinstance(chunk, torch.Tensor):
+                arr = (
+                    (chunk.clamp(0.0, 1.0) * 255.0)
+                    .round()
+                    .to(torch.uint8)
+                    .cpu()
+                    .permute(0, 2, 3, 1)
+                    .numpy()
+                )
+                pil_images = [Image.fromarray(img) for img in arr]
+            else:
+                pil_images = [img.convert("RGB") for img in chunk]
+
+            img_inputs = self.processor(
+                images=pil_images,
+                return_tensors="pt",
+            )
+            txt_inputs = self.processor(
+                text=chunk_prompts,
+                padding=True,
+                truncation=True,
+                max_length=77,
+                return_tensors="pt",
+            )
+
+            img_inputs = {
+                k: (
+                    v.to(device=self.device, dtype=self.dtype)
+                    if v.is_floating_point()
+                    else v.to(device=self.device)
+                )
+                for k, v in img_inputs.items()
+            }
+            txt_inputs = {k: v.to(device=self.device) for k, v in txt_inputs.items()}
+
+            img_embs = self.model.get_image_features(**img_inputs)
+            if not isinstance(img_embs, torch.Tensor):
+                img_embs = img_embs.pooler_output
+            img_embs = F.normalize(img_embs, p=2, dim=-1)
+
+            txt_embs = self.model.get_text_features(**txt_inputs)
+            if not isinstance(txt_embs, torch.Tensor):
+                txt_embs = txt_embs.pooler_output
+            txt_embs = F.normalize(txt_embs, p=2, dim=-1)
+
+            # Paired dot product avoids computing the full B x B matrix
+            chunk_scores = logit_scale * (txt_embs * img_embs).sum(dim=-1)
+            scores_list.append((chunk_scores / self.score_scale).float())
+
+        return torch.cat(scores_list, dim=0)
+
+
+def multi_score(device: torch.device, reward_config: Dict):
+    reward_type = str(reward_config.get("reward_type", "anime")).lower()
+    use_anime = reward_type in ("anime", "multi", "all")
+
+    w_pick = float(
+        reward_config.get("w_pickscore", 1.0 if reward_type == "pickscore" else 0.0)
+    )
+    use_pick = reward_type in ("pickscore", "multi", "all") or w_pick > 0.0
+
+    anime_model = None
+    if use_anime:
+        model = AnimeMultiReward(
+            swin_dir=reward_config.get("swin_dir", "model/wd_swinv2"),
+            four_cls_path=reward_config.get(
+                "four_cls_path", "models/four_class_classifier_best.pth"
+            ),
+            pair_model_path=reward_config.get(
+                "pair_model_path", "models/pair_classifier_best.pth"
+            ),
+            yolo_model_path=reward_config.get(
+                "yolo_model_path", "models/yolov8n-face.pt"
+            ),
+            device=device,
+            feature_dim=reward_config.get("feature_dim", 1024),
+            eval_batch_size=reward_config.get("eval_batch_size", 16),
+            yolo_conf=reward_config.get("yolo_conf", 0.45),
+        )
+
+    pick_model = None
+    if use_pick:
+        dtype_str = str(reward_config.get("pickscore_dtype", "fp32")).lower()
+        pick_dtype = torch.bfloat16 if dtype_str == "bf16" else torch.float32
+        pick_model = PickScoreReward(
+            device=device,
+            dtype=pick_dtype,
+            eval_batch_size=reward_config.get("eval_batch_size", 16),
+            processor_path=reward_config.get(
+                "pickscore_processor",
+                "laion/CLIP-ViT-H-14-laion2B-s32B-b79K",
+            ),
+            model_path=reward_config.get(
+                "pickscore_model", "yuvalkirstain/PickScore_v1"
+            ),
+            score_scale=reward_config.get("pickscore_scale", 26.0),
+        )
+
+    if anime_model is None and pick_model is None:
+        raise ValueError(f"Unsupported reward_type: {reward_type}")
     w_align = reward_config.get("w_align", 0.35)
     w_aes = reward_config.get("w_aes", 0.25)
     w_pair = reward_config.get("w_pair", 0.25)
@@ -522,30 +658,46 @@ def multi_score(device: torch.device, reward_config: Dict):
         prompt_metadata: List[Dict],
         only_strict: bool = False,
     ) -> Tuple[Dict[str, np.ndarray], Dict]:
-        features, tag_logits = model.forward_features(images)
+        r_total = torch.zeros(len(images), device=device, dtype=torch.float32)
+        rewards: Dict[str, np.ndarray] = {}
+        metadata: Dict[str, float] = {}
 
-        r_tag = model.compute_tag_reward(tag_logits, prompts, prompt_metadata)
-        r_aes = model.compute_aesthetic_reward(features)
-        r_pair = model.compute_pairwise_reward(features, prompts)
-        r_cnt = model.compute_count_reward(images, prompts, prompt_metadata)
+        if anime_model is not None:
+            features, tag_logits = model.forward_features(images)
 
-        r_total = w_align * r_tag + w_aes * r_aes + w_pair * r_pair + w_count * r_cnt
+            r_tag = model.compute_tag_reward(tag_logits, prompts, prompt_metadata) * 100
+            r_aes = model.compute_aesthetic_reward(features) * 100
+            r_pair = model.compute_pairwise_reward(features, prompts)
+            r_cnt = model.compute_count_reward(images, prompts, prompt_metadata) * 100
 
-        rewards = {
-            "avg": r_total.cpu().numpy(),
-            "tag_alignment": r_tag.cpu().numpy(),
-            "aesthetic": r_aes.cpu().numpy(),
-            "pairwise_tournament": r_pair.cpu().numpy(),
-            "face_count": r_cnt.cpu().numpy(),
-        }
+            r_total = (
+                w_align * r_tag + w_aes * r_aes + w_pair * r_pair + w_count * r_cnt
+            )
 
-        metadata = {
-            "mean_tag_score": float(r_tag.mean().item()),
-            "mean_aesthetic_score": float(r_aes.mean().item()),
-            "mean_pairwise_winrate": float(r_pair.mean().item()),
-            "mean_face_count_score": float(r_cnt.mean().item()),
-        }
+            rewards.update(
+                {
+                    "tag_alignment": r_tag.cpu().numpy(),
+                    "aesthetic": r_aes.cpu().numpy(),
+                    "pairwise_tournament": r_pair.cpu().numpy(),
+                    "face_count": r_cnt.cpu().numpy(),
+                }
+            )
+            metadata.update(
+                {
+                    "mean_tag_score": float(r_tag.mean().item()),
+                    "mean_aesthetic_score": float(r_aes.mean().item()),
+                    "mean_pairwise_winrate": float(r_pair.mean().item()),
+                    "mean_face_count_score": float(r_cnt.mean().item()),
+                }
+            )
 
+        if pick_model is not None:
+            r_pick = pick_model(images, prompts)
+            r_total = r_total + w_pick * r_pick
+            rewards["pickscore"] = r_pick.cpu().numpy()
+            metadata["mean_pickscore"] = float(r_pick.mean().item())
+
+        rewards["avg"] = r_total.cpu().numpy()
         return rewards, metadata
 
     return reward_fn

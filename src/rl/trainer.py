@@ -9,6 +9,7 @@ from typing import List, Dict, Any, Optional, Tuple
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import gc
+import json
 
 import numpy as np
 import torch
@@ -16,6 +17,7 @@ import torch.distributed as dist
 import wandb
 from omegaconf import DictConfig, OmegaConf
 from tqdm import tqdm
+from PIL import Image
 
 from src.trainer import Trainer
 from src.diffusion.sampling import (
@@ -281,6 +283,49 @@ class RLTrainer(Trainer):
         """
         Streams prompts continuously from the dataset like generate_synthetic.
         """
+        prompt_file = getattr(self.cfg.rl, "prompt_file", None)
+        if prompt_file:
+            if not os.path.exists(prompt_file):
+                raise FileNotFoundError(f"rl.prompt_file does not exist: {prompt_file}")
+
+            with open(prompt_file, "r", encoding="utf-8") as f:
+                if str(prompt_file).lower().endswith(".jsonl"):
+                    records = [json.loads(ln) for ln in f if ln.strip()]
+                else:
+                    records = json.load(f)
+
+            prompts = []
+            for item in records:
+                if isinstance(item, str):
+                    text = item
+                elif isinstance(item, (list, tuple)):
+                    # DPG JSON format: [prompt_id, prompt_text]
+                    text = item[1] if len(item) >= 2 else item[0]
+                elif isinstance(item, dict):
+                    # GenEval JSONL format: {"prompt": ..., ...}
+                    text = item.get("prompt") or item.get("text", "")
+                else:
+                    raise ValueError(f"Unsupported prompt entry type: {type(item)}")
+
+                text = str(text).strip()
+                if text:
+                    prompts.append(text)
+
+            if not prompts:
+                raise ValueError(f"No valid prompts found in: {prompt_file}")
+
+            if self.global_rank == 0:
+                logging.info(f"Loaded {len(prompts)} prompts from {prompt_file}")
+
+            # Shard across DDP ranks when enough prompts exist
+            if self.world_size > 1 and len(prompts) >= self.world_size:
+                prompts = prompts[self.global_rank :: self.world_size]
+
+            while True:
+                random.shuffle(prompts)
+                for p in prompts:
+                    yield p
+
         is_i1 = self.cfg.data.get("i1_dataset", False)
         target_tiers = self.cfg.data.get(
             "target_aesthetic_tiers",
@@ -399,10 +444,9 @@ class RLTrainer(Trainer):
         prompts = [c.get("prompt", "") for c in self.sample_configs]
         num_images = len(images)
 
-        avg_r = np.zeros(num_images, dtype=np.float32)
-        tag_r = np.zeros(num_images, dtype=np.float32)
-        aes_r = np.zeros(num_images, dtype=np.float32)
-        cnt_r = np.zeros(num_images, dtype=np.float32)
+        # support for arbitrary rewards
+        score_keys = set()
+        score_arrays = defaultdict(lambda: np.zeros(num_images, dtype=np.float32))
 
         # Bucket images and prompts
         shape_buckets = defaultdict(list)
@@ -410,7 +454,7 @@ class RLTrainer(Trainer):
             shape_key = (img.height, img.width)
             shape_buckets[shape_key].append((idx, img, prompt))
 
-        for shape_key, bucket_items in shape_buckets.items():
+        for _, bucket_items in shape_buckets.items():
             b_indices = [item[0] for item in bucket_items]
             b_imgs = [item[1] for item in bucket_items]
             b_prompts = [item[2] for item in bucket_items]
@@ -424,31 +468,29 @@ class RLTrainer(Trainer):
             img_tensor = torch.stack(tensor_list, dim=0)
             rewards_dict, _ = self.reward_fn(img_tensor, b_prompts, b_meta)
 
-            b_avg = rewards_dict.get("avg", np.zeros(len(b_imgs)))
-            b_tag = rewards_dict.get("tag_alignment", np.zeros(len(b_imgs)))
-            b_aes = rewards_dict.get("aesthetic", np.zeros(len(b_imgs)))
-            b_cnt = rewards_dict.get("face_count", np.zeros(len(b_imgs)))
-
-            for i, global_idx in enumerate(b_indices):
-                avg_r[global_idx] = float(b_avg[i])
-                tag_r[global_idx] = float(b_tag[i])
-                aes_r[global_idx] = float(b_aes[i])
-                cnt_r[global_idx] = float(b_cnt[i])
+            for key, vals in rewards_dict.items():
+                score_keys.add(key)
+                for i, global_idx in enumerate(b_indices):
+                    score_arrays[key][global_idx] = float(vals[i])
 
         eval_metrics = {
-            "eval/mean_reward": float(np.mean(avg_r)),
-            "eval/mean_tag_alignment": float(np.mean(tag_r)),
-            "eval/mean_aesthetic": float(np.mean(aes_r)),
-            "eval/mean_face_count": float(np.mean(cnt_r)),
+            "eval/mean_reward": float(np.mean(score_arrays["avg"])),
         }
+        for key in sorted(score_keys):
+            if key != "avg":
+                eval_metrics[f"eval/mean_{key}"] = float(np.mean(score_arrays[key]))
         log_metrics(eval_metrics, step=step, commit=False)
         torch.cuda.empty_cache()
 
-        caption_prompts = [
-            f"{p[:240]} | R_avg: {avg_r[i]:.2f} "
-            f"(Tag: {tag_r[i]:.2f}, Aes: {aes_r[i]:.2f}, Cnt: {cnt_r[i]:.2f})"
-            for i, p in enumerate(prompts)
-        ]
+        avg_r = score_arrays["avg"]
+        sub_keys = sorted(k for k in score_keys if k != "avg")
+        caption_prompts = []
+        for i, p in enumerate(prompts):
+            sub_str = ", ".join(f"{k}: {score_arrays[k][i]:.2f}" for k in sub_keys)
+            cap = f"{p[:240]} | R_avg: {avg_r[i]:.2f}"
+            if sub_str:
+                cap = f"{cap} ({sub_str})"
+            caption_prompts.append(cap)
 
         if io_executor is not None:
             io_executor.submit(
@@ -717,7 +759,7 @@ class RLTrainer(Trainer):
         meta = [{"tag_weights": {}} for _ in expanded_prompts]
         del decoded_images_cpu
 
-        rewards_dict, _ = self.reward_fn(images, expanded_prompts, meta)
+        rewards_dict, reward_meta = self.reward_fn(images, expanded_prompts, meta)
         raw_rewards = torch.as_tensor(rewards_dict["avg"], dtype=torch.float32)
 
         n_prev = min(4, images.shape[0])
@@ -794,6 +836,7 @@ class RLTrainer(Trainer):
         out_dict["pos_map"] = torch.cat(all_pos_maps, dim=0)
         del all_pos_maps
         out_dict["rewards"] = raw_rewards
+        out_dict["reward_meta"] = reward_meta
         out_dict["zero_std_ratio"] = zero_std_ratio
         out_dict["mean_reward_std"] = mean_reward_std
         out_dict["preview_images"] = preview_images
@@ -952,12 +995,15 @@ class RLTrainer(Trainer):
                         f"Window: [{l_win}:{r_win})] ---"
                     )
 
-                rollout_data = self.rollout_sampling(iteration)
+                rollout_data = self.rollout_sampling(
+                    iteration, l_win=l_win, r_win=r_win
+                )
 
                 preview_images = rollout_data.pop("preview_images", None)
                 preview_prompts = rollout_data.pop("preview_prompts", None)
                 zero_std_ratio = rollout_data.pop("zero_std_ratio", 0.0)
                 mean_reward_std = rollout_data.pop("mean_reward_std", 0.0)
+                reward_meta = rollout_data.pop("reward_meta", {})
 
                 if (
                     self.global_rank == 0
@@ -971,11 +1017,13 @@ class RLTrainer(Trainer):
                         "train/zero_std_ratio": zero_std_ratio,
                         "train/reward_std_mean": mean_reward_std,
                         "epoch": epoch + 1,
+                        **{f"train/rollout_{k}": v for k, v in reward_meta.items()},
                     }
                     if preview_images is not None and preview_prompts is not None:
                         preview_wandb = [
                             wandb.Image(
-                                img.float().permute(1, 2, 0).numpy(),
+                                # img.float().numpy(), both work correctly
+                                Image.fromarray(img.numpy()),
                                 caption=f"Epoch {epoch + 1}: {p[:200]}",
                             )
                             for img, p in zip(preview_images, preview_prompts)

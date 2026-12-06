@@ -19,6 +19,7 @@ from src.models.text_encoders.text_encoders import (
     HFTextEncoder,
     CLIPTextEncoderWrapper,
 )
+from src.models.autoencoder_kl_mage import AutoencoderKLMage
 from src.models.text_encoders.tokenizer import HFLLMTokenizer
 from src.utils.checkpointing import (
     load_pixel_weights,
@@ -531,13 +532,25 @@ def load_trainable_model(
             model_cfg, "vae_pretrained", None
         )
         if hf_vae_id:
+            vae_type = getattr(model_cfg, "vae_type", None)
             if global_rank == 0:
                 logging.info(f"Loading HuggingFace VAE: {hf_vae_id}")
-            vae = AutoencoderKL.from_pretrained(
-                hf_vae_id,
-                torch_dtype=autocast_dtype,
-                cache_dir=None,  # f"{models_path}/vae",
-            ).eval()
+            is_mage = vae_type == "mage" or "mage" in hf_vae_id.lower()
+            if is_mage:
+                vae = AutoencoderKLMage.from_pretrained(
+                    hf_vae_id,
+                    subfolder="vae",
+                    torch_dtype=dtype,
+                    flux_bn_source=getattr(model_cfg, "flux_bn_source", None),
+                    flux_bn_subfolder=getattr(model_cfg, "flux_bn_subfolder", None),
+                ).eval()
+                print("Using mage-flow vae!")
+            else:
+                vae = AutoencoderKL.from_pretrained(
+                    hf_vae_id,
+                    torch_dtype=autocast_dtype,
+                    cache_dir=None,  # f"{models_path}/vae",
+                ).eval()
         else:
             vae_path = f"{models_path}/vae/diffusion_pytorch_model.safetensors"
             vae = Vae.from_pretrained(VaeConfig(), vae_path).eval()

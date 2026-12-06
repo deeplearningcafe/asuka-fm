@@ -249,6 +249,7 @@ class Trainer:
                     self.text_encoder.register_comm_hook(state=None, hook=comm_hook)
 
         self.compile_model = cfg.train.get("compile_model", True)
+        self.compile_vae = cfg.train.get("compile_vae", False)
         if hasattr(torch, "compile") and self.compile_model:
             patch_torch_compile()
             patch_compiled_autograd()
@@ -257,7 +258,12 @@ class Trainer:
             # TODO: compile text_encoder and vae
             self.unet = torch.compile(self.unet)
             self.text_encoder = torch.compile(self.text_encoder)
-            # self.vae = torch.compile(self.vae)
+            if hasattr(torch, "compile") and self.compile_vae and self.vae is not None:
+                if self.global_rank == 0:
+                    logging.info("Compiling VAE decode/encode with torch.compile...")
+                self.vae.decode = torch.compile(self.vae.decode)
+                if not self.is_latent and not self.pixel_training:
+                    self.vae.encode = torch.compile(self.vae.encode)
             # if hasattr(self.objective, "_compiled_loss_step"):
             #     self.objective._compiled_loss_step = torch.compile(
             #         self.objective._compiled_loss_step

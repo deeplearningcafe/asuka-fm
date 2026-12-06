@@ -211,12 +211,45 @@ class RLTrainer(Trainer):
         reward_cfg = cfg.rl.get("reward_config", {})
         self.reward_fn = multi_score(self.device, reward_cfg)
 
+        reward_cfg = cfg.rl.get("reward_config", {})
+        self.reward_fn = multi_score(self.device, reward_cfg)
+        reward_type = str(reward_cfg.get("reward_type", "anime")).lower()
+        w_geneval = float(
+            reward_cfg.get("w_geneval", 1.0 if reward_type == "geneval" else 0.0)
+        )
+        self.is_geneval = reward_type in ("geneval", "all") or w_geneval > 0.0
+
         self.max_seq_len = getattr(self.cfg.data, "max_seq_len", 227)
         self.negative_prompt = getattr(
             self.cfg.rl,
             "negative_prompt",
             "worst quality, low quality, displeasing, bad score, worse score",
         )
+
+        # Override validation sample_configs with first 10 GenEval prompts
+        # so b_meta includes tag/include/exclude while keeping sampling defaults
+        if self.is_geneval:
+            prompt_file = getattr(self.cfg.rl, "prompt_file", None)
+            if not prompt_file:
+                raise ValueError(
+                    "rl.prompt_file is required when using GenEval reward."
+                )
+            records = self._read_prompt_file(prompt_file)[:10]
+            if self.sample_configs:
+                base_cfg = {
+                    k: v for k, v in self.sample_configs[0].items() if k != "prompt"
+                }
+            else:
+                res = getattr(self.cfg.data, "resolution", 512)
+                base_cfg = {
+                    "height": res,
+                    "width": res,
+                    "cfg_scale": self.cfg_scale,
+                    "negative_prompt": self.negative_prompt,
+                    "seed": self.cfg.train.seed,
+                }
+            self.sample_configs = [{**base_cfg, **rec} for rec in records]
+
         self._prompt_stream = self._prompt_generator()
 
         if self.global_rank == 0:
@@ -279,20 +312,23 @@ class RLTrainer(Trainer):
 
         return l_start, l_start + self.window_size
 
+    def _read_prompt_file(self, prompt_file: str) -> List[Any]:
+        """Loads prompt records from a JSON array or JSONL file."""
+        if not os.path.exists(prompt_file):
+            raise FileNotFoundError(f"rl.prompt_file does not exist: {prompt_file}")
+        with open(prompt_file, "r", encoding="utf-8") as f:
+            raw_text = f.read().strip()
+        if raw_text.startswith("["):
+            return json.loads(raw_text)
+        return [json.loads(ln) for ln in raw_text.splitlines() if ln.strip()]
+
     def _prompt_generator(self):
         """
         Streams prompts continuously from the dataset like generate_synthetic.
         """
         prompt_file = getattr(self.cfg.rl, "prompt_file", None)
         if prompt_file:
-            if not os.path.exists(prompt_file):
-                raise FileNotFoundError(f"rl.prompt_file does not exist: {prompt_file}")
-
-            with open(prompt_file, "r", encoding="utf-8") as f:
-                if str(prompt_file).lower().endswith(".jsonl"):
-                    records = [json.loads(ln) for ln in f if ln.strip()]
-                else:
-                    records = json.load(f)
+            records = self._read_prompt_file(prompt_file)
 
             prompts = []
             for item in records:
@@ -304,12 +340,13 @@ class RLTrainer(Trainer):
                 elif isinstance(item, dict):
                     # GenEval JSONL format: {"prompt": ..., ...}
                     text = item.get("prompt") or item.get("text", "")
+                    meta = item
                 else:
                     raise ValueError(f"Unsupported prompt entry type: {type(item)}")
 
                 text = str(text).strip()
                 if text:
-                    prompts.append(text)
+                    prompts.append((text, meta))
 
             if not prompts:
                 raise ValueError(f"No valid prompts found in: {prompt_file}")
@@ -323,8 +360,8 @@ class RLTrainer(Trainer):
 
             while True:
                 random.shuffle(prompts)
-                for p in prompts:
-                    yield p
+                for p, m in prompts:
+                    yield p, m
 
         is_i1 = self.cfg.data.get("i1_dataset", False)
         target_tiers = self.cfg.data.get(
@@ -377,7 +414,11 @@ class RLTrainer(Trainer):
                     gen_prompt = str(raw_prompt).strip()
 
                 if gen_prompt:
-                    yield gen_prompt
+                    meta = {
+                        "tag_weights": raw_sample.get("tag_weights", {}),
+                        "tag_weight": float(raw_sample.get("tag_weight", 1.0)),
+                    }
+                    yield gen_prompt, meta
 
     @torch.no_grad()
     def sample_and_evaluate(
@@ -450,15 +491,17 @@ class RLTrainer(Trainer):
 
         # Bucket images and prompts
         shape_buckets = defaultdict(list)
-        for idx, (img, prompt) in enumerate(zip(images, prompts)):
+        for idx, (img, cfg_item) in enumerate(zip(images, self.sample_configs)):
             shape_key = (img.height, img.width)
-            shape_buckets[shape_key].append((idx, img, prompt))
+            shape_buckets[shape_key].append(
+                (idx, img, cfg_item.get("prompt", ""), cfg_item)
+            )
 
         for _, bucket_items in shape_buckets.items():
             b_indices = [item[0] for item in bucket_items]
             b_imgs = [item[1] for item in bucket_items]
             b_prompts = [item[2] for item in bucket_items]
-            b_meta = [{"tag_weights": {}} for _ in b_prompts]
+            b_meta = [{"tag_weights": {}, **item[3]} for item in bucket_items]
 
             tensor_list = []
             for img in b_imgs:
@@ -532,7 +575,17 @@ class RLTrainer(Trainer):
 
         if l_win is None or r_win is None:
             l_win, r_win = self._get_active_window(iteration)
-        prompts = [next(self._prompt_stream) for _ in range(self.rollout_num_prompts)]
+        prompt_items = [
+            next(self._prompt_stream) for _ in range(self.rollout_num_prompts)
+        ]
+        prompts, prompt_metas = [], []
+        for item in prompt_items:
+            if isinstance(item, tuple):
+                prompts.append(item[0])
+                prompt_metas.append(item[1])
+            else:
+                prompts.append(item)
+                prompt_metas.append({"tag_weights": {}})
         if self.global_rank == 0:
             logging.info(f"Rollout Prompts Sampled ({len(prompts)}): {prompts[:2]}")
 
@@ -756,7 +809,7 @@ class RLTrainer(Trainer):
             torch.cuda.empty_cache()
 
         images = torch.cat(decoded_images_cpu, dim=0)
-        meta = [{"tag_weights": {}} for _ in expanded_prompts]
+        meta = [m for m in prompt_metas for _ in range(self.group_num_samples)]
         del decoded_images_cpu
 
         rewards_dict, reward_meta = self.reward_fn(images, expanded_prompts, meta)

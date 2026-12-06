@@ -1,4 +1,3 @@
-import argparse
 import csv
 import os
 import re
@@ -6,6 +5,10 @@ from collections import defaultdict
 from typing import Dict, List, Optional, Tuple, Union
 import json
 import logging
+import pickle
+import requests
+from requests.adapters import HTTPAdapter, Retry
+import io
 
 import numpy as np
 from PIL import Image
@@ -599,6 +602,72 @@ class PickScoreReward(nn.Module):
         return torch.cat(scores_list, dim=0)
 
 
+def geneval_score(reward_config: Dict):
+    """Submits batched images to the local GenEval FastAPI reward server."""
+    url = os.environ.get("GENEVAL_URL") or reward_config.get(
+        "geneval_url", "http://127.0.0.1:18085"
+    )
+    batch_size = int(reward_config.get("geneval_batch_size", 64))
+    timeout = int(reward_config.get("geneval_timeout", 120))
+    default_strict = bool(reward_config.get("geneval_only_strict", False))
+
+    sess = requests.Session()
+    sess.trust_env = False
+    retries = Retry(
+        total=5,
+        backoff_factor=1,
+        status_forcelist=[500, 502, 503],
+        allowed_methods=["POST"],
+    )
+    sess.mount("http://", HTTPAdapter(max_retries=retries))
+
+    def _fn(
+        images: torch.Tensor,
+        metadata: List[Dict],
+        only_strict: Optional[bool] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        strict_flag = default_strict if only_strict is None else only_strict
+        imgs_np = (
+            (images.clamp(0, 1) * 255.0)
+            .round()
+            .to(torch.uint8)
+            .cpu()
+            .numpy()
+            .transpose(0, 2, 3, 1)
+        )
+
+        all_scores: List[float] = []
+        all_strict: List[float] = []
+        for start in range(0, len(imgs_np), batch_size):
+            img_chunk = imgs_np[start : start + batch_size]
+            meta_chunk = metadata[start : start + batch_size]
+            jpeg_images = []
+            for img_arr in img_chunk:
+                buf = io.BytesIO()
+                Image.fromarray(img_arr).save(buf, format="JPEG", quality=95)
+                jpeg_images.append(buf.getvalue())
+
+            payload = pickle.dumps(
+                {
+                    "images": jpeg_images,
+                    "meta_datas": meta_chunk,
+                    "only_strict": strict_flag,
+                }
+            )
+            resp = sess.post(url, data=payload, timeout=timeout)
+            resp.raise_for_status()
+            resp_data = pickle.loads(resp.content)
+            all_scores.extend(resp_data["scores"])
+            all_strict.extend(resp_data["strict_rewards"])
+
+        return (
+            np.asarray(all_scores, dtype=np.float32),
+            np.asarray(all_strict, dtype=np.float32),
+        )
+
+    return _fn
+
+
 def multi_score(device: torch.device, reward_config: Dict):
     reward_type = str(reward_config.get("reward_type", "anime")).lower()
     use_anime = reward_type in ("anime", "multi", "all")
@@ -608,9 +677,14 @@ def multi_score(device: torch.device, reward_config: Dict):
     )
     use_pick = reward_type in ("pickscore", "multi", "all") or w_pick > 0.0
 
+    w_geneval = float(
+        reward_config.get("w_geneval", 1.0 if reward_type == "geneval" else 0.0)
+    )
+    use_geneval = reward_type in ("geneval", "all") or w_geneval > 0.0
+
     anime_model = None
     if use_anime:
-        model = AnimeMultiReward(
+        anime_model = AnimeMultiReward(
             swin_dir=reward_config.get("swin_dir", "model/wd_swinv2"),
             four_cls_path=reward_config.get(
                 "four_cls_path", "models/four_class_classifier_best.pth"
@@ -645,7 +719,9 @@ def multi_score(device: torch.device, reward_config: Dict):
             score_scale=reward_config.get("pickscore_scale", 26.0),
         )
 
-    if anime_model is None and pick_model is None:
+    geneval_fn = geneval_score(reward_config) if use_geneval else None
+
+    if anime_model is None and pick_model is None and geneval_fn is None:
         raise ValueError(f"Unsupported reward_type: {reward_type}")
     w_align = reward_config.get("w_align", 0.35)
     w_aes = reward_config.get("w_aes", 0.25)
@@ -663,12 +739,17 @@ def multi_score(device: torch.device, reward_config: Dict):
         metadata: Dict[str, float] = {}
 
         if anime_model is not None:
-            features, tag_logits = model.forward_features(images)
+            features, tag_logits = anime_model.forward_features(images)
 
-            r_tag = model.compute_tag_reward(tag_logits, prompts, prompt_metadata) * 100
-            r_aes = model.compute_aesthetic_reward(features) * 100
-            r_pair = model.compute_pairwise_reward(features, prompts)
-            r_cnt = model.compute_count_reward(images, prompts, prompt_metadata) * 100
+            r_tag = (
+                anime_model.compute_tag_reward(tag_logits, prompts, prompt_metadata)
+                * 100
+            )
+            r_aes = anime_model.compute_aesthetic_reward(features) * 100
+            r_pair = anime_model.compute_pairwise_reward(features, prompts)
+            r_cnt = (
+                anime_model.compute_count_reward(images, prompts, prompt_metadata) * 100
+            )
 
             r_total = (
                 w_align * r_tag + w_aes * r_aes + w_pair * r_pair + w_count * r_cnt
@@ -696,6 +777,17 @@ def multi_score(device: torch.device, reward_config: Dict):
             r_total = r_total + w_pick * r_pick
             rewards["pickscore"] = r_pick.cpu().numpy()
             metadata["mean_pickscore"] = float(r_pick.mean().item())
+
+        if geneval_fn is not None:
+            gv_score, gv_strict = geneval_fn(
+                images, prompt_metadata, only_strict=only_strict
+            )
+            r_gv = torch.as_tensor(gv_score, device=device, dtype=torch.float32)
+            r_total = r_total + w_geneval * r_gv
+            rewards["geneval_score"] = gv_score
+            rewards["geneval_strict"] = gv_strict
+            metadata["mean_geneval_score"] = float(gv_score.mean())
+            metadata["mean_geneval_strict"] = float(gv_strict.mean())
 
         rewards["avg"] = r_total.cpu().numpy()
         return rewards, metadata

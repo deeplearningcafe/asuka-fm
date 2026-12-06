@@ -645,7 +645,11 @@ def main():
     timestamp_folder = datetime.now().strftime("%Y-%m-%d-%H-%M")
     output_dir = os.path.join(args.output_dir, timestamp_folder)
     demo = create_ui(model_bundle, output_dir)
-    demo.launch(server_port=args.port, share=args.share)
+    demo.launch(
+        server_port=args.port,
+        share=args.share,
+        server_name="0.0.0.0",
+    )
 
 
 if __name__ == "__main__":

@@ -82,6 +82,12 @@ def generate_images_ui(
     is_dit = model_bundle["is_dit"]
     vae_mean = model_bundle["vae_mean"]
     vae_std = model_bundle["vae_std"]
+    vae_batch_size = int(
+        model_bundle.get(
+            "vae_batch_size",
+            cfg.models.get("vae_batch_size", 4),
+        )
+    )
     in_channels = model_bundle["in_channels"]
     coord_system = model_bundle["coord_system"]
     objective = cfg.train.get("objective", "flow_matching")
@@ -152,13 +158,14 @@ def generate_images_ui(
         use_unet_mult=not is_dit,
         vae_mean=vae_mean,
         vae_std=vae_std,
+        vae_batch_size=vae_batch_size,
         in_channels=in_channels,
         coord_system=coord_system,
         pixel_sampling=pixel_sampling,
         prediction_target=prediction_target,
         noise_scale=noise_scale,
-        clip_prediction=clip_prediction,
-        dynamic_thresholding=dynamic_thresholding,
+        clip_prediction=clip_pred,
+        dynamic_thresholding=dyn_thresh,
         cfg_interval=res_cfg_interval,
     )
 
@@ -228,11 +235,11 @@ def read_metadata(image: Optional[Image.Image]) -> str:
 def send_to_generation(image: Optional[Image.Image]) -> List[Any]:
     """Parses PNG metadata dictionary to populate UI generation sliders."""
     if image is None:
-        return [gr.skip()] * 11
+        return [gr.skip()] * 13
     try:
         parameters = image.info.get("parameters", "")
         if not parameters:
-            return [gr.skip()] * 11
+            return [gr.skip()] * 13
         data = json.loads(parameters)
         interval = data.get("cfg_interval", [gr.skip(), gr.skip()])
         start_t = interval[0] if len(interval) > 0 else gr.skip()
@@ -253,7 +260,7 @@ def send_to_generation(image: Optional[Image.Image]) -> List[Any]:
             end_t,
         ]
     except Exception:
-        return [gr.skip()] * 11
+        return [gr.skip()] * 13
 
 
 def create_ui(model_bundle: Dict[str, Any], default_out_dir: str):
@@ -399,9 +406,6 @@ def create_ui(model_bundle: Dict[str, Any], default_out_dir: str):
                             with gr.Row():
                                 zoom = gr.Slider(
                                     0.5, 2.0, value=1.0, step=0.05, label="Zoom"
-                                )
-                                shift = gr.Slider(
-                                    0.1, 5.0, value=1.0, step=0.1, label="Time Shift"
                                 )
                             with gr.Row():
                                 x_shift = gr.Slider(
@@ -619,6 +623,7 @@ def main():
     vae_std = getattr(cfg.models, "vae_std", 1.0 / 0.18215)
     vae_mean = torch.tensor(vae_mean, device=device, dtype=dtype).view(1, -1, 1, 1)
     vae_std = torch.tensor(vae_std, device=device, dtype=dtype).view(1, -1, 1, 1)
+    vae_batch_size = int(cfg.models.get("vae_batch_size", 4))
 
     model_bundle = {
         "cfg": cfg,
@@ -633,6 +638,7 @@ def main():
         "is_dit": model_type in ["dual_stream", "sprint_dual"],
         "vae_mean": vae_mean,
         "vae_std": vae_std,
+        "vae_batch_size": vae_batch_size,
         "in_channels": cfg.models.get("in_channels", 4),
         "coord_system": (
             "aspect_norm"

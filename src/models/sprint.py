@@ -2,6 +2,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 from src.models.layers import (
+    MixedPrecisionRMSNorm,
     TimeEmbeddings,
     TransformerTextAdapter,
 )
@@ -110,7 +111,8 @@ def restore_full_sequence(x_masked, ids_restore, mask_token):
     B, K, D = x_masked.shape
     N = ids_restore.shape[1]
 
-    mask_tokens = mask_token.expand(B, N - K, D)
+    # Cast mask_token to activation dtype to avoid BF16 -> FP32 promotion
+    mask_tokens = mask_token.to(x_masked.dtype).expand(B, N - K, D)
     x_concat = torch.cat([x_masked, mask_tokens], dim=1)
 
     index = ids_restore.unsqueeze(-1).expand(-1, -1, D)
@@ -151,6 +153,7 @@ class SprintDualStreamDiT(DualStreamDiT):
         use_pixel_decoder: bool = False,
         input_level: str = "patch_level",
         upsample_mode: str = "ConvTranspose",
+        use_gated_attn: bool = False,
     ):
         # Prevent base constructor block initialization
         nn.Module.__init__(self)
@@ -173,6 +176,7 @@ class SprintDualStreamDiT(DualStreamDiT):
         self.use_calibrated_spatial = use_calibrated_spatial
         self.use_pixel_decoder = use_pixel_decoder
         self.input_level = input_level
+        self.use_gated_attn = bool(use_gated_attn)
 
         def should_checkpoint(layer_idx: int) -> bool:
             return self.use_checkpointing and (
@@ -223,6 +227,7 @@ class SprintDualStreamDiT(DualStreamDiT):
                     mlp_ratio,
                     eps=eps,
                     use_checkpointing=should_checkpoint(in_start_idx + i),
+                    use_gated_attn=self.use_gated_attn,
                 )
                 for i in range(self.encoder_depth)
             ]
@@ -240,6 +245,7 @@ class SprintDualStreamDiT(DualStreamDiT):
                     mlp_ratio,
                     eps=eps,
                     use_checkpointing=should_checkpoint(mid_start_idx + i),
+                    use_gated_attn=self.use_gated_attn,
                 )
                 for i in range(self.middle_depth)
             ]
@@ -256,14 +262,16 @@ class SprintDualStreamDiT(DualStreamDiT):
                     mlp_ratio,
                     eps=eps,
                     use_skip=True,
+                    update_text=(i < self.decoder_depth - 1),
                     use_checkpointing=should_checkpoint(out_start_idx + i),
+                    use_gated_attn=self.use_gated_attn,
                 )
                 for i in range(self.decoder_depth)
             ]
         )
         current_layer_idx += self.decoder_depth
 
-        self.norm_final = nn.RMSNorm(hidden_size, eps=eps)
+        self.norm_final = MixedPrecisionRMSNorm(hidden_size, eps=eps)
         if self.use_pixel_decoder:
             self.pixel_decoder = LocalDecoder(
                 in_channels=in_channels,
@@ -301,6 +309,9 @@ class SprintDualStreamDiT(DualStreamDiT):
                 p.requires_grad = False
             for p in last_block.mlp_text.parameters():
                 p.requires_grad = False
+            if last_block.use_skip:
+                for p in last_block.skip_linear_text.parameters():
+                    p.requires_grad = False
 
         # Freeze unused drop parameters based on drop_target
         if self.drop_target not in ["text", "both"]:
@@ -334,15 +345,19 @@ class SprintDualStreamDiT(DualStreamDiT):
 
         cos, sin = freqs
         D_half = cos.shape[-1]
+        if cos.ndim == 4:
+            gather_idx = ids_keep[:, :, None, None].expand(-1, -1, 1, D_half)
+        else:
+            gather_idx = ids_keep.unsqueeze(-1).expand(-1, -1, D_half)
         cos_sparse = torch.gather(
             cos,
             dim=1,
-            index=ids_keep.unsqueeze(-1).expand(-1, -1, D_half),
+            index=gather_idx,
         )
         sin_sparse = torch.gather(
             sin,
             dim=1,
-            index=ids_keep.unsqueeze(-1).expand(-1, -1, D_half),
+            index=gather_idx,
         )
         freqs_sparse = (cos_sparse, sin_sparse)
         return tokens_sparse, freqs_sparse, ids_keep, ids_restore
@@ -371,7 +386,8 @@ class SprintDualStreamDiT(DualStreamDiT):
         text_pos_ids, image_pos_ids = self._build_position_ids(
             text_mask, h_patches, w_patches, pos_map=pos_map
         )
-        all_pos_ids = torch.cat([text_pos_ids, image_pos_ids], dim=1)
+        seq_img = image_tokens.shape[1]
+        all_pos_ids = torch.cat([image_pos_ids, text_pos_ids], dim=1)
         cos, sin = self.rope_embedder(all_pos_ids)
 
         text_rotary_emb = None
@@ -383,7 +399,7 @@ class SprintDualStreamDiT(DualStreamDiT):
             sin_full = torch.cat([sin, sin], dim=-1)
             rotary_emb = torch.cat([cos_full, sin_full], dim=-1)
             # first token is time step
-            text_rotary_emb = rotary_emb[:, 1 : 1 + text_len]
+            text_rotary_emb = rotary_emb[:, seq_img + 1 : seq_img + 1 + text_len]
 
         # 3. Prepare Text Tokens
         text_tokens = self.text_adapter(
@@ -393,9 +409,19 @@ class SprintDualStreamDiT(DualStreamDiT):
         )
         text_tokens = torch.cat([time_token, text_tokens], dim=1)
 
-        seq_text = text_tokens.shape[1]
-        text_freqs = (cos[:, :seq_text], sin[:, :seq_text])
-        image_freqs = (cos[:, seq_text:], sin[:, seq_text:])
+        # Cast/unsqueeze RoPE tables and build masks once for all blocks
+        act_dtype = image_tokens.dtype
+        cos = cos.to(act_dtype).unsqueeze(2)
+        sin = sin.to(act_dtype).unsqueeze(2)
+
+        joint_freqs = (cos, sin)
+        image_freqs = (cos[:, :seq_img], sin[:, :seq_img])
+        text_freqs = (cos[:, seq_img:], sin[:, seq_img:])
+
+        image_mask = torch.ones((bsz, seq_img), dtype=torch.bool, device=x.device)
+        attn_mask = torch.cat([image_mask, text_mask], dim=1)[:, None, None, :]
+        # text attention mask on activation dtype
+        text_mask_scale = text_mask[:, :, None].to(act_dtype)
 
         skips = []
         for block in self.in_blocks:
@@ -405,11 +431,14 @@ class SprintDualStreamDiT(DualStreamDiT):
                 image_freqs,
                 text_freqs,
                 text_mask,
+                attn_mask=attn_mask,
+                text_mask_scale=text_mask_scale,
+                joint_freqs=joint_freqs,
             )
             skips.append((image_tokens, text_tokens))
 
-        mask_token_image_3d = self.mask_token_image.view(1, 1, -1)
-        mask_token_text_3d = self.mask_token_text.view(1, 1, -1)
+        mask_token_image_3d = self.mask_token_image.to(act_dtype).view(1, 1, -1)
+        mask_token_text_3d = self.mask_token_text.to(act_dtype).view(1, 1, -1)
 
         image_tokens_clone = image_tokens.clone()
         text_tokens_clone = text_tokens.clone()
@@ -436,16 +465,39 @@ class SprintDualStreamDiT(DualStreamDiT):
                     text_ids_restore,
                 ) = self._drop_tokens(text_tokens, text_freqs)
                 text_mask_sparse = torch.gather(text_mask, dim=1, index=text_ids_keep)
+                text_mask_scale_sparse = text_mask_sparse[:, :, None].to(act_dtype)
             else:
                 text_tokens_sparse = text_tokens
                 text_freqs_sparse = text_freqs
                 text_mask_sparse = text_mask
+                text_mask_scale_sparse = text_mask_scale
+
+            seq_img_sparse = image_tokens_sparse.shape[1]
+            image_mask_sparse = (
+                image_mask
+                if seq_img_sparse == seq_img
+                else torch.ones(
+                    (bsz, seq_img_sparse),
+                    dtype=torch.bool,
+                    device=x.device,
+                )
+            )
+            attn_mask_sparse = torch.cat([image_mask_sparse, text_mask_sparse], dim=1)[
+                :, None, None, :
+            ]
+            joint_freqs_sparse = (
+                torch.cat([image_freqs_sparse[0], text_freqs_sparse[0]], dim=1),
+                torch.cat([image_freqs_sparse[1], text_freqs_sparse[1]], dim=1),
+            )
         else:
             image_tokens_sparse = image_tokens
             image_freqs_sparse = image_freqs
             text_tokens_sparse = text_tokens
             text_freqs_sparse = text_freqs
             text_mask_sparse = text_mask
+            text_mask_scale_sparse = text_mask_scale
+            attn_mask_sparse = attn_mask
+            joint_freqs_sparse = joint_freqs
 
         # Middle blocks
         for block in self.mid_blocks:
@@ -455,6 +507,9 @@ class SprintDualStreamDiT(DualStreamDiT):
                 image_freqs_sparse,
                 text_freqs_sparse,
                 text_mask_sparse,
+                attn_mask=attn_mask_sparse,
+                text_mask_scale=text_mask_scale_sparse,
+                joint_freqs=joint_freqs_sparse,
             )
 
         # Restore sequences
@@ -524,6 +579,9 @@ class SprintDualStreamDiT(DualStreamDiT):
                 text_freqs,
                 text_mask,
                 skip=skip_tensors,
+                attn_mask=attn_mask,
+                text_mask_scale=text_mask_scale,
+                joint_freqs=joint_freqs,
             )
 
         # last text tokens dualdit is useless, only K and V are used,

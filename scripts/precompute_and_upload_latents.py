@@ -29,6 +29,7 @@ from src.data.streaming_dataset import (
     _worker_init_fn,
 )
 from src.utils.logging_utils import Logger
+from src.models.autoencoder_kl_mage import AutoencoderKLMage
 
 logging.basicConfig(
     level=logging.INFO,
@@ -581,10 +582,23 @@ def precompute_and_upload(
     vae_downsample = cfg.data.get("vae_downsample_factor", 8)
 
     logging.info(f"Loading VAE from {vae_path} on {device_obj} ({torch_dtype})")
-    vae = AutoencoderKL.from_pretrained(
-        vae_path,
-        torch_dtype=torch_dtype,
-    ).to(device_obj)
+    vae_type = getattr(cfg.model, "vae_type", None)
+    is_mage = vae_type == "mage" or "mage" in vae_path.lower()
+    if is_mage:
+        vae = AutoencoderKLMage.from_pretrained(
+            vae_path,
+            subfolder="vae",
+            torch_dtype=torch_dtype,
+            flux_bn_source=cfg.models.get("flux_bn_source", None),
+            flux_bn_subfolder=cfg.models.get("flux_bn_subfolder", None),
+        ).to(device_obj)
+    else:
+        vae = AutoencoderKL.from_pretrained(
+            vae_path,
+            torch_dtype=torch_dtype,
+            cache_dir=None,  # f"{models_path}/vae",
+        ).to(device_obj)
+
     vae.eval()
     vae.requires_grad_(False)
 

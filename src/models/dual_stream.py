@@ -8,6 +8,7 @@ from src.models.layers import (
     TimeEmbeddings,
     TransformerTextAdapter,
     MultimodalRopeEmbedder,
+    MixedPrecisionRMSNorm,
     _default_rope_axes_dims,
 )
 
@@ -19,22 +20,23 @@ def _apply_multimodal_rope(
     if freqs is None:
         return x
     cos, sin = freqs
-    orig_dtype = x.dtype
     sh = x.shape
 
     # Real-valued elementwise math (fuses cleanly in TorchInductor)
-    x_pair = x.float().view(*sh[:-1], -1, 2)
+    x_pair = x.view(*sh[:-1], -1, 2)
     x0 = x_pair[..., 0]
     x1 = x_pair[..., 1]
 
-    cos = cos.unsqueeze(2).float()
-    sin = sin.unsqueeze(2).float()
+    # pre unsqueeze in forward
+    if cos.ndim == 3:
+        cos = cos.unsqueeze(2)
+        sin = sin.unsqueeze(2)
+    if cos.dtype != x.dtype:
+        cos = cos.to(x.dtype)
+        sin = sin.to(x.dtype)
 
-    out0 = (x0 * cos - x1 * sin).unsqueeze(-1)
-    out1 = (x0 * sin + x1 * cos).unsqueeze(-1)
-
-    out = torch.cat([out0, out1], dim=-1).reshape(sh)
-    return out.to(orig_dtype)
+    out = torch.stack([x0 * cos - x1 * sin, x0 * sin + x1 * cos], dim=-1)
+    return out.reshape(sh)
 
 
 class SwiGLUFFN(nn.Module):
@@ -49,20 +51,33 @@ class SwiGLUFFN(nn.Module):
 
 
 class MMDiTAttention(nn.Module):
-    def __init__(self, hidden_size: int, num_heads: int, eps: float = 1e-5) -> None:
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        eps: float = 1e-5,
+        update_text: bool = True,
+        use_gated_attn: bool = False,
+    ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
         self.num_heads = num_heads
         self.head_dim = hidden_size // num_heads
+        self.update_text = update_text
+        self.use_gated_attn = use_gated_attn
 
         self.qkv_image = nn.Linear(hidden_size, 3 * hidden_size)
         self.qkv_text = nn.Linear(hidden_size, 3 * hidden_size)
 
-        self.q_norm = nn.RMSNorm(self.head_dim, eps=eps)
-        self.k_norm = nn.RMSNorm(self.head_dim, eps=eps)
+        self.q_norm = MixedPrecisionRMSNorm(self.head_dim, eps=eps)
+        self.k_norm = MixedPrecisionRMSNorm(self.head_dim, eps=eps)
 
         self.proj_image = nn.Linear(hidden_size, hidden_size)
         self.proj_text = nn.Linear(hidden_size, hidden_size)
+        if self.use_gated_attn:
+            self.gate_image = nn.Linear(hidden_size, hidden_size)
+            if self.update_text:
+                self.gate_text = nn.Linear(hidden_size, hidden_size)
 
     def forward(
         self,
@@ -71,6 +86,9 @@ class MMDiTAttention(nn.Module):
         image_freqs: tuple[torch.Tensor, torch.Tensor],
         text_freqs: tuple[torch.Tensor, torch.Tensor],
         text_mask: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        text_mask_scale: torch.Tensor | None = None,
+        joint_freqs: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         bsz, image_len, _ = image_tokens.shape
         text_len = text_tokens.shape[1]
@@ -83,35 +101,54 @@ class MMDiTAttention(nn.Module):
         q_image, k_image, v_image = project(self.qkv_image, image_tokens)
         q_text, k_text, v_text = project(self.qkv_text, text_tokens)
 
-        q_image, k_image = self.q_norm(q_image), self.k_norm(k_image)
-        q_text, k_text = self.q_norm(q_text), self.k_norm(k_text)
+        # Concat before QK-norm and RoPE to halve kernel launches
+        q = self.q_norm(torch.cat([q_image, q_text], dim=1))
+        k = self.k_norm(torch.cat([k_image, k_text], dim=1))
+        v = torch.cat([v_image, v_text], dim=1)
 
-        # Apply 3D RoPE
-        q_image = _apply_multimodal_rope(q_image, image_freqs)
-        k_image = _apply_multimodal_rope(k_image, image_freqs)
-        q_text = _apply_multimodal_rope(q_text, text_freqs)
-        k_text = _apply_multimodal_rope(k_text, text_freqs)
+        if joint_freqs is None and image_freqs is not None and text_freqs is not None:
+            joint_freqs = (
+                torch.cat([image_freqs[0], text_freqs[0]], dim=1),
+                torch.cat([image_freqs[1], text_freqs[1]], dim=1),
+            )
+        if joint_freqs is not None:
+            q = _apply_multimodal_rope(q, joint_freqs)
+            k = _apply_multimodal_rope(k, joint_freqs)
 
-        # Transpose for SDPA: [B, Heads, SeqLen, HeadDim]
-        q = torch.cat([q_image, q_text], dim=1).transpose(1, 2)
-        k = torch.cat([k_image, k_text], dim=1).transpose(1, 2)
-        v = torch.cat([v_image, v_text], dim=1).transpose(1, 2)
+        # Contiguous [B, Heads, SeqLen, HeadDim] layout for attention kernels
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
 
-        image_mask = torch.ones(
-            (bsz, image_len), dtype=torch.bool, device=text_tokens.device
-        )
-        key_mask = torch.cat([image_mask, text_mask.bool()], dim=1)
-        attn_mask = key_mask[:, None, None, :]
+        if attn_mask is None and text_mask is not None:
+            image_mask = torch.ones(
+                (bsz, image_len), dtype=torch.bool, device=text_tokens.device
+            )
+            key_mask = torch.cat([image_mask, text_mask.bool()], dim=1)
+            attn_mask = key_mask[:, None, None, :]
 
+        # uses xformers instead of fa2 if mask is passed
+        # TODO: test flex attention
         out = F.scaled_dot_product_attention(
             q, k, v, attn_mask=attn_mask, dropout_p=0.0, is_causal=False
         )
         out = out.transpose(1, 2).reshape(bsz, image_len + text_len, self.hidden_size)
 
-        # Zero out masked text tokens
-        out = out * key_mask[:, :, None].to(out.dtype)
+        attn_img = out[:, :image_len]
+        if self.use_gated_attn:
+            attn_img = attn_img * torch.sigmoid(self.gate_image(image_tokens))
+        out_img = self.proj_image(attn_img)
+        if not self.update_text:
+            return out_img, None
 
-        return self.proj_image(out[:, :image_len]), self.proj_text(out[:, image_len:])
+        out_txt = out[:, image_len:]
+        if self.use_gated_attn:
+            out_txt = out_txt * torch.sigmoid(self.gate_text(text_tokens))
+        if text_mask_scale is None and text_mask is not None:
+            text_mask_scale = text_mask[:, :, None].to(out.dtype)
+        if text_mask_scale is not None:
+            out_txt = out_txt * text_mask_scale
+        return out_img, self.proj_text(out_txt)
 
 
 class DualStreamDiTBlock(nn.Module):
@@ -123,21 +160,30 @@ class DualStreamDiTBlock(nn.Module):
         eps: float = 1e-5,
         use_skip: bool = False,
         use_checkpointing: bool = True,
+        update_text: bool = True,
+        use_gated_attn: bool = False,
     ) -> None:
         super().__init__()
         self.use_skip = use_skip
         self.use_checkpointing = use_checkpointing
+        self.update_text = update_text
         if use_skip:
             self.skip_linear_image = nn.Linear(2 * hidden_size, hidden_size)
             self.skip_linear_text = nn.Linear(2 * hidden_size, hidden_size)
 
         # Sandwich Norm
-        self.norm1 = nn.RMSNorm(hidden_size, eps=eps)
-        self.norm2 = nn.RMSNorm(hidden_size, eps=eps)
-        self.norm3 = nn.RMSNorm(hidden_size, eps=eps)
-        self.norm4 = nn.RMSNorm(hidden_size, eps=eps)
+        self.norm1 = MixedPrecisionRMSNorm(hidden_size, eps=eps)
+        self.norm2 = MixedPrecisionRMSNorm(hidden_size, eps=eps)
+        self.norm3 = MixedPrecisionRMSNorm(hidden_size, eps=eps)
+        self.norm4 = MixedPrecisionRMSNorm(hidden_size, eps=eps)
 
-        self.attn = MMDiTAttention(hidden_size, num_heads, eps=eps)
+        self.attn = MMDiTAttention(
+            hidden_size,
+            num_heads,
+            eps=eps,
+            update_text=update_text,
+            use_gated_attn=use_gated_attn,
+        )
 
         hidden_features = int(2 / 3 * int(hidden_size * mlp_ratio))
         # Round up to next multiple of 128
@@ -164,6 +210,8 @@ class DualStreamDiTBlock(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Encapsulates skip connection calculations to checkpoint them."""
         img_out = self.skip_linear_image(torch.cat([image_tokens, skip_image], dim=-1))
+        if not self.update_text:
+            return img_out, text_tokens
         txt_out = self.skip_linear_text(torch.cat([text_tokens, skip_text], dim=-1))
         return img_out, txt_out
 
@@ -176,14 +224,15 @@ class DualStreamDiTBlock(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Groups all post-attention calculations to discard intermediates."""
         image_tokens = image_tokens + self.norm3(image_attn)
-        text_tokens = text_tokens + self.norm3(text_attn)
 
         # inner sandwich norms (norm2 -> FFN -> norm4)
         image_mlp = self.norm4(self.mlp_image(self.norm2(image_tokens)))
-        text_mlp = self.norm4(self.mlp_text(self.norm2(text_tokens)))
-
         image_tokens = image_tokens + image_mlp
-        text_tokens = text_tokens + text_mlp
+
+        if self.update_text and text_attn is not None:
+            text_tokens = text_tokens + self.norm3(text_attn)
+            text_mlp = self.norm4(self.mlp_text(self.norm2(text_tokens)))
+            text_tokens = text_tokens + text_mlp
 
         # use token mask out of checkpoint as no grad tensors ignored
         return image_tokens, text_tokens
@@ -195,8 +244,24 @@ class DualStreamDiTBlock(nn.Module):
         image_freqs: tuple[torch.Tensor, torch.Tensor],
         text_freqs: tuple[torch.Tensor, torch.Tensor],
         text_mask: torch.Tensor,
-        skip: tuple[torch.Tensor, torch.Tensor] = None,
+        skip: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        attn_mask: Optional[torch.Tensor] = None,
+        text_mask_scale: Optional[torch.Tensor] = None,
+        joint_freqs: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if text_mask is not None:
+            if attn_mask is None:
+                bsz, img_len = image_tokens.shape[0], image_tokens.shape[1]
+                img_mask = torch.ones(
+                    (bsz, img_len),
+                    dtype=torch.bool,
+                    device=text_tokens.device,
+                )
+                key_mask = torch.cat([img_mask, text_mask.bool()], dim=1)
+                attn_mask = key_mask[:, None, None, :]
+            if text_mask_scale is None:
+                text_mask_scale = text_mask[:, :, None].to(text_tokens.dtype)
+
         if self.use_skip and skip is not None:
             image_tokens, text_tokens = self._checkpoint(
                 self._run_skip,
@@ -212,6 +277,9 @@ class DualStreamDiTBlock(nn.Module):
             image_freqs,
             text_freqs,
             text_mask,
+            attn_mask=attn_mask,
+            text_mask_scale=text_mask_scale,
+            joint_freqs=joint_freqs,
         )
 
         image_tokens, text_tokens = self._checkpoint(
@@ -222,8 +290,8 @@ class DualStreamDiTBlock(nn.Module):
             text_attn,
         )
 
-        if text_mask is not None:
-            text_tokens = text_tokens * text_mask[:, :, None].to(text_tokens.dtype)
+        if self.update_text and text_mask_scale is not None:
+            text_tokens = text_tokens * text_mask_scale
         return image_tokens, text_tokens
 
 
@@ -348,6 +416,7 @@ class LocalDecoder(nn.Module):
             x: Raw noisy pixel patch tensor of shape [B * N, C, 16, 16].
             c: DiT conditioning token tensor of shape [B * N, D, 1, 1].
         """
+
         def _forward_impl(x_in, c_in):
             enc1_out = self.enc1(x_in)
             p1 = self.pool1(enc1_out)
@@ -413,6 +482,7 @@ class DualStreamDiT(nn.Module):
         use_pixel_decoder: bool = False,
         input_level: str = "patch_level",
         upsample_mode: str = "ConvTranspose",
+        use_gated_attn: bool = False,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
@@ -425,6 +495,7 @@ class DualStreamDiT(nn.Module):
         self.use_rope_text_adapter = use_rope_text_adapter
         self.use_pixel_decoder = use_pixel_decoder
         self.input_level = input_level
+        self.use_gated_attn = bool(use_gated_attn)
 
         def should_checkpoint(layer_idx: int) -> bool:
             return self.use_checkpointing and (
@@ -477,6 +548,7 @@ class DualStreamDiT(nn.Module):
                     mlp_ratio,
                     eps=eps,
                     use_checkpointing=should_checkpoint(in_start_idx + i),
+                    use_gated_attn=self.use_gated_attn,
                 )
                 for i in range(num_in_blocks)
             ]
@@ -489,6 +561,7 @@ class DualStreamDiT(nn.Module):
             mlp_ratio,
             eps=eps,
             use_checkpointing=should_checkpoint(current_layer_idx),
+            use_gated_attn=self.use_gated_attn,
         )
         current_layer_idx += 1
 
@@ -501,14 +574,16 @@ class DualStreamDiT(nn.Module):
                     mlp_ratio,
                     eps=eps,
                     use_skip=True,
+                    update_text=(i < num_in_blocks),
                     use_checkpointing=should_checkpoint(out_start_idx + i),
+                    use_gated_attn=self.use_gated_attn,
                 )
                 for i in range(1, num_in_blocks + 1)
             ]
         )
         current_layer_idx += num_in_blocks
 
-        self.norm_final = nn.RMSNorm(hidden_size, eps=eps)
+        self.norm_final = MixedPrecisionRMSNorm(hidden_size, eps=eps)
 
         if self.use_pixel_decoder:
             self.pixel_decoder = LocalDecoder(
@@ -533,6 +608,9 @@ class DualStreamDiT(nn.Module):
                 p.requires_grad = False
             for p in last_block.mlp_text.parameters():
                 p.requires_grad = False
+            if last_block.use_skip:
+                for p in last_block.skip_linear_text.parameters():
+                    p.requires_grad = False
 
     def _initialize_patch_embed(self) -> None:
         """Initialize patch embedding like nn.Linear (standard DiT practice)."""
@@ -655,7 +733,8 @@ class DualStreamDiT(nn.Module):
                 s_cond = s_cond.permute(0, 3, 1, 2).contiguous()
                 return self.pixel_decoder(x, s_cond)
 
-        tokens = self.proj_out(self.norm_final(image_tokens))  # [B, H*W, p*p*C_out]
+        # norm already applied before
+        tokens = self.proj_out(s)  # [B, H*W, p*p*C_out]
         tokens = tokens.reshape(bsz, h_patches, w_patches, p, p, self.out_channels)
         tokens = tokens.permute(0, 5, 1, 3, 2, 4).reshape(bsz, self.out_channels, H, W)
         return tokens
@@ -686,7 +765,8 @@ class DualStreamDiT(nn.Module):
         text_pos_ids, image_pos_ids = self._build_position_ids(
             text_mask, h_patches, w_patches, pos_map=pos_map
         )
-        all_pos_ids = torch.cat([text_pos_ids, image_pos_ids], dim=1)
+        seq_img = image_tokens.shape[1]
+        all_pos_ids = torch.cat([image_pos_ids, text_pos_ids], dim=1)
         cos, sin = self.rope_embedder(all_pos_ids)
 
         text_rotary_emb = None
@@ -698,7 +778,7 @@ class DualStreamDiT(nn.Module):
             sin_full = torch.cat([sin, sin], dim=-1)
             rotary_emb = torch.cat([cos_full, sin_full], dim=-1)
             # first token is time step
-            text_rotary_emb = rotary_emb[:, 1 : 1 + text_len]
+            text_rotary_emb = rotary_emb[:, seq_img + 1 : seq_img + 1 + text_len]
 
         # 3. Prepare Text Tokens
         text_tokens = self.text_adapter(
@@ -708,9 +788,19 @@ class DualStreamDiT(nn.Module):
         )
         text_tokens = torch.cat([time_token, text_tokens], dim=1)
 
-        seq_text = text_tokens.shape[1]
-        text_freqs = (cos[:, :seq_text], sin[:, :seq_text])
-        image_freqs = (cos[:, seq_text:], sin[:, seq_text:])
+        # Cast/unsqueeze RoPE tables and build masks once for all blocks
+        act_dtype = image_tokens.dtype
+        cos = cos.to(act_dtype).unsqueeze(2)
+        sin = sin.to(act_dtype).unsqueeze(2)
+
+        joint_freqs = (cos, sin)
+        image_freqs = (cos[:, :seq_img], sin[:, :seq_img])
+        text_freqs = (cos[:, seq_img:], sin[:, seq_img:])
+
+        image_mask = torch.ones((bsz, seq_img), dtype=torch.bool, device=x.device)
+        attn_mask = torch.cat([image_mask, text_mask], dim=1)[:, None, None, :]
+        # text attention mask on activation dtype
+        text_mask_scale = text_mask[:, :, None].to(act_dtype)
 
         skips = []
         for block in self.in_blocks:
@@ -720,6 +810,9 @@ class DualStreamDiT(nn.Module):
                 image_freqs,
                 text_freqs,
                 text_mask,
+                attn_mask=attn_mask,
+                text_mask_scale=text_mask_scale,
+                joint_freqs=joint_freqs,
             )
             skips.append((image_tokens, text_tokens))
 
@@ -729,6 +822,9 @@ class DualStreamDiT(nn.Module):
             image_freqs,
             text_freqs,
             text_mask,
+            attn_mask=attn_mask,
+            text_mask_scale=text_mask_scale,
+            joint_freqs=joint_freqs,
         )
 
         for block in self.out_blocks:
@@ -740,6 +836,9 @@ class DualStreamDiT(nn.Module):
                 text_freqs,
                 text_mask,
                 skip=skip_tensors,
+                attn_mask=attn_mask,
+                text_mask_scale=text_mask_scale,
+                joint_freqs=joint_freqs,
             )
 
         return self._decode_output(image_tokens, x, bsz, h_patches, w_patches, p, H, W)

@@ -1026,11 +1026,57 @@ def create_optim(unet, text_encoder, conf: omegaconf.DictConfig):
     return optim
 
 
+def create_distill_optim(
+    model: nn.Module,
+    conf: omegaconf.DictConfig,
+    lr: float,
+    weight_decay: Optional[float] = None,
+    betas: Optional[tuple[float, float]] = None,
+) -> torch.optim.Optimizer:
+    """Creates optimizer for distillation student or fake score model."""
+    wd = conf.train.wd if weight_decay is None else float(weight_decay)
+    if betas is None:
+        distill_cfg = getattr(conf, "distill", None)
+        betas = tuple(getattr(distill_cfg, "betas", (0.0, 0.999)))
+    else:
+        betas = tuple(betas)
+
+    no_decay_keywords = ("bias", "norm")
+    decay_params, no_decay_params = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        clean_name = (
+            name[len("_orig_mod.") :] if name.startswith("_orig_mod.") else name
+        )
+        if any(k in clean_name for k in no_decay_keywords):
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+
+    param_groups = []
+    if decay_params:
+        param_groups.append({"params": decay_params, "lr": lr, "weight_decay": wd})
+    if no_decay_params:
+        param_groups.append({"params": no_decay_params, "lr": lr, "weight_decay": 0.0})
+
+    if conf.train.use_bitsandbytes:
+        import bitsandbytes as bnb
+
+        return bnb.optim.AdamW8bit(param_groups, lr=lr, betas=betas)
+    if conf.train.use_kahan_sum:
+        from src.optimizer.adamw_8bit import AdamW8bitKahan
+
+        return AdamW8bitKahan(param_groups, lr=lr, betas=betas)
+    return torch.optim.AdamW(param_groups, lr=lr, betas=betas, fused=True)
+
+
 def create_scheduler(
     optim,
     train_loader,
     conf: omegaconf.DictConfig,
     total_steps_override: Optional[int] = None,
+    base_lr_override: Optional[float] = None,
 ):
     """Creates a flexible LR scheduler supporting WSD, Cosine, and Constant."""
     for group in optim.param_groups:
@@ -1083,7 +1129,7 @@ def create_scheduler(
 
     min_lr_ratio = conf.train.get("min_lr_ratio", 0.05)
     decay_type = conf.train.get("decay_type", "cosine")
-    base_lr = conf.train.lr
+    base_lr = conf.train.lr if base_lr_override is None else base_lr_override
 
     schedulers = []
     milestones = []

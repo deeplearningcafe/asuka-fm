@@ -9,6 +9,7 @@ import torch.multiprocessing as mp
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.rl.trainer import RLTrainer
+from src.distill.trainer import DistillTrainer
 from src.utils.logging_utils import Logger
 
 
@@ -17,9 +18,7 @@ def _clean_excepthook(exc_type, exc_value, exc_traceback):
     import traceback
 
     sys.stderr.write("\n=== UNCAUGHT EXCEPTION ENCOUNTERED ===\n")
-    traceback.print_exception(
-        exc_type, exc_value, exc_traceback, file=sys.stderr
-    )
+    traceback.print_exception(exc_type, exc_value, exc_traceback, file=sys.stderr)
     sys.stderr.flush()
     logging.error(
         "Uncaught exception:",
@@ -37,6 +36,12 @@ def main():
         default="config.yaml",
         help="Path to the training configuration YAML file",
     )
+    parser.add_argument(
+        "--type",
+        type=str,
+        choices=["rl", "distill"],
+        default="rl",
+    )
     args = parser.parse_args()
 
     if not os.path.exists(args.config):
@@ -45,16 +50,24 @@ def main():
     cfg = OmegaConf.load(args.config)
     model_type = getattr(cfg.models, "model_type", "unet")
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    save_dir = os.path.join("results", "rl", timestamp)
+    training_type = args.type
+    save_dir = os.path.join("results", training_type, timestamp)
 
     Logger.setup_logging(
         save_dir=save_dir,
-        logging_name=f"{model_type}_rl_flow_grpo",
+        logging_name=f"{model_type}_{training_type}_flow_grpo",
     )
     logging.info(cfg)
 
-    # Initialize RLTrainer for rollout sampling and policy updates
-    trainer = RLTrainer(cfg)
+    if training_type == "rl":
+        # Initialize RLTrainer for rollout sampling and policy updates
+        trainer = RLTrainer(cfg)
+    elif training_type == "distill":
+        trainer = DistillTrainer(cfg)
+    else:
+        raise ValueError(
+            f"{training_type} is not supported. Only rl or distill are available."
+        )
     trainer.fit(timestamp=timestamp)
 
 
@@ -79,3 +92,4 @@ if __name__ == "__main__":
         pass
 
     main()
+

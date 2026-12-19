@@ -782,7 +782,9 @@ def multi_score(device: torch.device, reward_config: Dict):
             gv_score, gv_strict = geneval_fn(
                 images, prompt_metadata, only_strict=only_strict
             )
-            r_gv = torch.as_tensor(gv_score, device=device, dtype=torch.float32)
+            gv_score *= 100.0
+            gv_strict *= 100.0
+            r_gv = torch.as_tensor(gv_score, device=device, dtype=torch.float32) * 100.0
             r_total = r_total + w_geneval * r_gv
             rewards["geneval_score"] = gv_score
             rewards["geneval_strict"] = gv_strict

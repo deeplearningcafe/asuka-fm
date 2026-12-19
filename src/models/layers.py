@@ -38,6 +38,29 @@ def apply_rotary_emb(x: torch.Tensor, rotary_emb: torch.Tensor) -> torch.Tensor:
     return x * cos + x_rot * sin
 
 
+class MixedPrecisionRMSNorm(nn.RMSNorm):
+    """RMSNorm preserving low-precision activation dtype under autocast."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dtype in (torch.bfloat16, torch.float16):
+            w = self.weight.to(x.dtype) if self.weight is not None else None
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                return F.rms_norm(x, self.normalized_shape, w, self.eps)
+        return super().forward(x)
+
+
+class MixedPrecisionLayerNorm(nn.LayerNorm):
+    """LayerNorm preserving low-precision activation dtype under autocast."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dtype in (torch.bfloat16, torch.float16):
+            w = self.weight.to(x.dtype) if self.weight is not None else None
+            b = self.bias.to(x.dtype) if self.bias is not None else None
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                return F.layer_norm(x, self.normalized_shape, w, b, self.eps)
+        return super().forward(x)
+
+
 class TimeEmbeddings(nn.Module):
     """
     Calculates sinusoidal embeddings and projects them.
@@ -55,7 +78,9 @@ class TimeEmbeddings(nn.Module):
         half_dim = sinusoidal_dim // 2
 
         exponent = -math.log(max_period) * torch.arange(
-            start=0, end=half_dim, dtype=torch.float32, device="cuda"
+            start=0,
+            end=half_dim,
+            dtype=torch.float32,
         )
         exponent = exponent / half_dim
 
@@ -81,8 +106,8 @@ class TimeEmbeddings(nn.Module):
         return emb
 
     def forward(self, timesteps: torch.Tensor, sample: torch.Tensor):
-        if timesteps.max() <= 1.001:
-            timesteps = timesteps * 1000.0
+        scale = torch.where(timesteps.max() <= 1.001, 1000.0, 1.0)
+        timesteps = timesteps * scale
 
         timesteps = timesteps.expand(sample.shape[0])
         sin_emb = self._get_sinusoidal_embeddings(timesteps)
@@ -147,8 +172,8 @@ class Attention(nn.Module):
         self.norm_q = None
         self.norm_k = None
         if qk_norm == "rms_norm":
-            self.norm_q = nn.RMSNorm(self.head_dim, eps=eps)
-            self.norm_k = nn.RMSNorm(self.head_dim, eps=eps)
+            self.norm_q = MixedPrecisionRMSNorm(self.head_dim, eps=eps)
+            self.norm_k = MixedPrecisionRMSNorm(self.head_dim, eps=eps)
 
         if self.use_flash_attention:
             self.forward = self.forward_flash_attention
@@ -378,9 +403,9 @@ class TransformerBlock(nn.Module):
 
         def get_norm(dim):
             if norm_type == "layer_norm":
-                return nn.LayerNorm(dim)
+                return MixedPrecisionLayerNorm(dim)
             elif norm_type == "rms_norm":
-                return nn.RMSNorm(dim)
+                return MixedPrecisionRMSNorm(dim)
             else:
                 raise ValueError(f"Unknown norm_type: {norm_type}")
 
@@ -512,6 +537,7 @@ def compute_calibrated_spatial_freqs(
     log_min = math.log(min_freq)
     log_freqs = torch.linspace(log_max, log_min, dim // 2)
     return log_freqs.exp()
+
 
 # based on https://github.com/zlab-princeton/i1/blob/main/torch_inference/generate.py
 def _default_rope_axes_dims(head_dim: int) -> tuple[int, int, int]:

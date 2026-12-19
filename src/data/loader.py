@@ -27,9 +27,9 @@ def worker_init_fn(worker_id: int) -> None:
     on shared machines and resets HTTP connection pools.
     """
     # Prevent each worker from spawning multiple CPU threads
-    #torch.set_num_threads(1)
-    #os.environ["OMP_NUM_THREADS"] = "1"
-    #os.environ["MKL_NUM_THREADS"] = "1"
+    # torch.set_num_threads(1)
+    # os.environ["OMP_NUM_THREADS"] = "1"
+    # os.environ["MKL_NUM_THREADS"] = "1"
 
     try:
         if hasattr(_http, "reset_sessions"):
@@ -43,12 +43,11 @@ def worker_init_fn(worker_id: int) -> None:
     if worker_info is not None:
         dataset = worker_info.dataset
         # Unwrap IterableDataset wrappers if present
-        if hasattr(dataset, "dataset") and isinstance(
-            dataset.dataset, H5LatentDataset
-        ):
+        if hasattr(dataset, "dataset") and isinstance(dataset.dataset, H5LatentDataset):
             dataset.dataset._initialize_worker()
         elif isinstance(dataset, H5LatentDataset):
             dataset._initialize_worker()
+
 
 def create_dataloader(
     cfg, rank, tokenizer=None, vae=None, autocast_dtype=torch.float32
@@ -232,25 +231,6 @@ def create_dataloader(
     )
 
     return dataloader
-
-
-def worker_init_fn(worker_id: int):
-    """
-    Initializes individual worker processes, invoking internal state setup
-    for worker-exclusive H5 handle generation.
-    """
-    logging.info(f"Initializing worker {worker_id}")
-    worker_info = torch.utils.data.get_worker_info()
-    if worker_info:
-        dataset = worker_info.dataset
-        if isinstance(dataset, H5LatentDataset):
-            dataset._initialize_worker()
-        else:
-            warnings.warn(
-                f"Worker {worker_id} received unexpected dataset type: {type(dataset)}"
-            )
-    else:
-        logging.info("Running in main process, worker_init_fn called.")
 
 
 def cleanup_h5_handles():

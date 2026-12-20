@@ -158,6 +158,56 @@ def apply_dynamic_threshold(
     return (pred_x / s).clamp(-max_val, max_val)
 
 
+def convert_pred_to_velocity(
+    model_out: torch.Tensor,
+    z: torch.Tensor,
+    t: torch.Tensor,
+    schedule: BaseSchedule,
+    prediction_target: str = "v",
+    noise_scale: float = 1.0,
+    clip_prediction: bool = False,
+    dynamic_thresholding: bool = False,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """
+    Converts raw model output (v, x, or eps) into flow velocity v.
+    Returns (v_pred, x_pred), where x_pred is None for v-prediction.
+    """
+    if prediction_target == "v":
+        return model_out, None
+
+    view_shape = (-1,) + (1,) * (z.ndim - 1)
+    alpha, sigma, d_alpha, d_sigma = [
+        c.view(view_shape) for c in schedule.get_coefficients(t)
+    ]
+    if noise_scale != 1.0:
+        sigma = sigma * noise_scale
+        d_sigma = d_sigma * noise_scale
+
+    if prediction_target == "x":
+        pred_x = model_out
+        if dynamic_thresholding:
+            pred_x = apply_dynamic_threshold(pred_x, t_val=float(t[0].item()))
+        elif clip_prediction:
+            pred_x = pred_x.clamp(-1.0, 1.0)
+        min_sigma = (
+            0.05 * noise_scale if (clip_prediction or dynamic_thresholding) else 1e-2
+        )
+        sigma_safe = sigma.clamp(min=min_sigma)
+        eps_recon = (z - alpha * pred_x) / sigma_safe
+        v_pred = d_alpha * pred_x + d_sigma * eps_recon
+        return v_pred, pred_x
+
+    if prediction_target == "eps":
+        alpha_safe = alpha.clamp(min=1e-5)
+        pred_x = (z - sigma * model_out) / alpha_safe
+        if clip_prediction:
+            pred_x = pred_x.clamp(-1.0, 1.0)
+        v_pred = d_alpha * pred_x + d_sigma * model_out
+        return v_pred, pred_x
+
+    raise ValueError(f"Unknown prediction target: {prediction_target}")
+
+
 class CFGModelWrapper:
     """
     Wraps the model for CFG. When cfg_scale <= 1.0 or unconditional
@@ -308,7 +358,12 @@ def sample_euler(
                 break
 
             # here we could use jit 0.05
-            min_sigma = 0.05 * noise_scale if (clip_prediction or dynamic_thresholding) else 1e-2
+            min_sigma = (
+                0.05 * noise_scale
+                if (clip_prediction or dynamic_thresholding)
+                else 1e-2
+            )
+
             sigma_safe = sigma.clamp(min=min_sigma)
             eps_recon = (z - alpha * pred) / sigma_safe
             v = d_alpha * pred + d_sigma * eps_recon

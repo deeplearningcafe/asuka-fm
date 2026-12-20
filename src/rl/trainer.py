@@ -22,6 +22,7 @@ from PIL import Image
 from src.trainer import Trainer
 from src.diffusion.sampling import (
     CFGModelWrapper,
+    convert_pred_to_velocity,
     compute_inference_pos_map,
     generate_samples,
 )
@@ -208,6 +209,19 @@ class RLTrainer(Trainer):
                 cfg_scale=self.cfg_scale,
             )
 
+        self.clip_prediction = getattr(
+            self.cfg.sampling, "clip_prediction", self.pixel_training
+        )
+        self.dynamic_thresholding = getattr(
+            self.cfg.sampling, "dynamic_thresholding", self.pixel_training
+        )
+        self.cfg_interval = tuple(
+            getattr(
+                self.cfg.sampling,
+                "cfg_interval",
+                (0.0, 0.90) if self.pixel_training else (0.0, 1.0),
+            )
+        )
         reward_cfg = cfg.rl.get("reward_config", {})
         self.reward_fn = multi_score(self.device, reward_cfg)
 
@@ -571,7 +585,8 @@ class RLTrainer(Trainer):
         unet_base.eval()
         if self.train_te:
             self.text_encoder.eval()
-        self.vae.eval()
+        if not self.pixel_training:
+            self.vae.eval()
 
         if l_win is None or r_win is None:
             l_win, r_win = self._get_active_window(iteration)
@@ -602,7 +617,12 @@ class RLTrainer(Trainer):
         # TODO: use original prompt shape
         h = getattr(self.cfg.data, "resolution", 512)
         w = getattr(self.cfg.data, "resolution", 512)
-        h_lat, w_lat = h // 8, w // 8
+        if self.pixel_training:
+            h_lat, w_lat = h, w
+            vae_scale = 1
+        else:
+            h_lat, w_lat = h // 8, w // 8
+            vae_scale = 8
 
         chunk_size = self.rollout_batch_size
         if self.algorithm == "fdfo" and chunk_size % 2 != 0:
@@ -637,7 +657,7 @@ class RLTrainer(Trainer):
                     height=h,
                     width=w,
                     patch_size=self.patch_size,
-                    vae_scale=8,
+                    vae_scale=vae_scale,
                     coord_system=self.coord_system,
                     device=self.device,
                     dtype=self.dtype,
@@ -694,6 +714,9 @@ class RLTrainer(Trainer):
                     dtype=torch.float32,
                 )
 
+            if self.noise_scale != 1.0:
+                z = z * self.noise_scale
+
             wrapper = CFGModelWrapper(
                 unet=unet_base,
                 combined_embeddings=combined_embeddings,
@@ -703,6 +726,7 @@ class RLTrainer(Trainer):
                 attention_mask=combined_attn_mask,
                 use_unet_mult=False if self.is_dit else True,
                 pos_map=pos_map,
+                cfg_interval=self.cfg_interval,
             )
 
             step_fn = (
@@ -722,11 +746,28 @@ class RLTrainer(Trainer):
                 t_tensor = torch.full((curr_bs,), t_val, device=self.device)
 
                 with torch.autocast(device_type="cuda", dtype=self.autocast_dtype):
-                    v_pred = wrapper(z_curr, t_tensor)
+                    model_out = wrapper(z_curr, t_tensor)
+
+                v_pred, pred_x = convert_pred_to_velocity(
+                    model_out=model_out,
+                    z=z_curr,
+                    t=t_tensor,
+                    schedule=self.schedule,
+                    prediction_target=self.prediction_target,
+                    noise_scale=self.noise_scale,
+                    clip_prediction=self.clip_prediction,
+                    dynamic_thresholding=self.dynamic_thresholding,
+                )
 
                 in_window = l_win <= step_idx < r_win
 
-                if self.algorithm == "fdfo":
+                is_final_x_step = self.prediction_target == "x" and (
+                    step_idx == self.num_sde_steps - 1 or t_val + dt_step >= 0.999
+                )
+
+                if is_final_x_step and (self.algorithm == "fdfo" or not in_window):
+                    z_next = pred_x
+                elif self.algorithm == "fdfo":
                     cur_gamma = self.gamma if in_window else 0.0
                     z_next = edm_flow_step(
                         sample=z_curr,
@@ -792,21 +833,27 @@ class RLTrainer(Trainer):
             del u_enc_states, u_attn_mask
             torch.cuda.empty_cache()
 
-        vae_bs = getattr(self.cfg.models, "vae_batch_size", 2)
-        vae_dtype = next(self.vae.parameters()).dtype
         all_final_lats = torch.cat(final_latents_cpu, dim=0)
         del final_latents_cpu
-        decoded_images_cpu = []
 
-        for v_i in range(0, num_samples, vae_bs):
-            lat_chunk = all_final_lats[v_i : v_i + vae_bs].to(self.device)
-            raw_lat = (lat_chunk.float() * self.vae_std) + self.vae_mean
-            with torch.autocast(device_type="cuda", dtype=self.autocast_dtype):
-                dec = self.vae.decode(raw_lat.to(vae_dtype)).sample
-            dec = (dec.float() / 2.0 + 0.5).clamp(0, 1)
-            decoded_images_cpu.append(dec.cpu())
-            del lat_chunk, raw_lat, dec
-            torch.cuda.empty_cache()
+        if self.pixel_training:
+            if self.clip_prediction:
+                all_final_lats = all_final_lats.clamp(-1.0, 1.0)
+            images = (all_final_lats.float() / 2.0 + 0.5).clamp(0, 1)
+        else:
+            vae_bs = getattr(self.cfg.models, "vae_batch_size", 2)
+            vae_dtype = next(self.vae.parameters()).dtype
+            decoded_images_cpu = []
+
+            for v_i in range(0, num_samples, vae_bs):
+                lat_chunk = all_final_lats[v_i : v_i + vae_bs].to(self.device)
+                raw_lat = (lat_chunk.float() * self.vae_std) + self.vae_mean
+                with torch.autocast(device_type="cuda", dtype=self.autocast_dtype):
+                    dec = self.vae.decode(raw_lat.to(vae_dtype)).sample
+                dec = (dec.float() / 2.0 + 0.5).clamp(0, 1)
+                decoded_images_cpu.append(dec.cpu())
+                del lat_chunk, raw_lat, dec
+                torch.cuda.empty_cache()
 
         images = torch.cat(decoded_images_cpu, dim=0)
         meta = [m for m in prompt_metas for _ in range(self.group_num_samples)]

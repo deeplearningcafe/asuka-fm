@@ -10,6 +10,7 @@ def edm_flow_step(
     t: torch.Tensor,
     dt: float,
     gamma: float = 0.0025,
+    noise_scale: float = 1.0,
     generator: Optional[torch.Generator] = None,
 ) -> torch.Tensor:
     """
@@ -44,7 +45,7 @@ def edm_flow_step(
     t_paper = 1.0 - t_tilde
     denom = gamma * t_paper + 1.0
     scale = 1.0 / denom
-    noise_scale = t_paper * math.sqrt(gamma * gamma + 2.0 * gamma) / denom
+    noise_std = noise_scale * t_paper * math.sqrt(gamma * gamma + 2.0 * gamma) / denom
 
     eps = torch.randn(
         sample.shape,
@@ -52,7 +53,7 @@ def edm_flow_step(
         device=sample.device,
         dtype=torch.float32,
     )
-    next_sample = scale * overshoot_sample + noise_scale * eps
+    next_sample = scale * overshoot_sample + noise_std * eps
     return next_sample.to(sample.dtype)
 
 
